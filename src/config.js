@@ -11,6 +11,8 @@ import {
   firstExistingPython,
   pythonCandidates,
 } from './paths.js'
+// 隐私收敛：迁移逻辑在 privacy.js（不 import 任何插件模块），这里只引用，避免循环 import。
+import { migrateImplicitAutoArchive } from './privacy.js'
 
 /**
  * Configuration for the vector memory engine.
@@ -83,6 +85,14 @@ export const DEFAULTS = {
     on_startup: true,
     interval_min: 0,
     startup_delay_sec: 12,
+    // 单个源一次索引的超时（秒）。0 = 不限：大源首建在慢机器上可能远超 30 分钟。
+    timeoutSec: 1800,
+    // 单任务内逐源索引：进度按「源 i/N · 标签 · 已算 x/y 块」显示，一个源失败不影响其余源。
+    per_source: true,
+    // 启动自动索引的块数上限：本次预计要算的块数超过它就只提示、不自动跑（0 = 不限）。
+    auto_max_chunks: 2000,
+    // 启动增量只覆盖「最近 N 天文件有变动」的已建成源；0 = 不限。
+    startup_recent_days: 0,
   },
   // 跨盘项目：会话所在目录会被自动登记成一个源，和 memory 走同一条索引/检索链路。
   project_sources: [],
@@ -144,8 +154,27 @@ export const DEFAULTS = {
     transcripts_dir: '',
     // 归档器：DSH 会话存档目录留空 = 自动探测（~/.dsh/sessions，可用 DSH_VECTOR_MEMORY_SESSIONS 覆盖）
     sessions_dir: '',
-    auto_archive: true,
+    // 隐私收敛（2026-12-01）：默认关。打开后每次归档都会把「用户提问 + 助手正文」完整对话
+    // 明文写进 <data_dir>/transcripts/（见 archive.js renderMd），只能手动清理，所以新装不默认落盘。
+    // 老 config 里**没写**这一项的按旧行为补 true，见 archive.js migrateImplicitAutoArchive。
+    auto_archive: false,
     archive_interval_min: 120,
+  },
+  // 分级记忆（S3a）：只做「痕迹 + 判档 + 建议」，不自动改档。
+  memory_tiers: {
+    // 总开关默认关：显式打开才会在设置页跑判档/建议（判档本身只读，不会动索引）。
+    enabled: false,
+    // 冷热分界（天）：30 天内有过活动算热，30–60 天算温，更久算冷。
+    hot_days: 30,
+    // 保留键位但强制 false（设计原则 D3：降档只建议、不自动执行）。
+    auto_demote: false,
+    // 使用痕迹 sidecar 文件名，落在 <data_dir>/ 根下。
+    trace_file: 'tier-state.json',
+    // 建议清单最多列几个源。
+    suggest_top: 10,
+    // S3a-4 体积闸：热/温源估正文块数超过这个值，建议改为「文件卡」——
+    // 避免把「热但巨大」的源建议升回正文，把 S2 省下来的块又请回来。
+    hot_max_chunks: 3000,
   },
 }
 
@@ -172,6 +201,10 @@ export const LIMITS = [
   { path: 'index.on_startup', type: 'bool', label: '启动时索引一次' },
   { path: 'index.interval_min', type: 'int', min: 0, max: 1440, label: '定时索引间隔（分钟）' },
   { path: 'index.startup_delay_sec', type: 'int', min: 2, max: 600, label: '启动延迟（秒）' },
+  { path: 'index.timeoutSec', type: 'int', min: 0, max: 86400, label: '单个源索引超时（秒，0=不限）' },
+  { path: 'index.per_source', type: 'bool', label: '逐源索引（一个任务里一个源一个源地跑）' },
+  { path: 'index.auto_max_chunks', type: 'int', min: 0, max: 200000, label: '启动自动索引的块数上限（超过只提示，0=不限）' },
+  { path: 'index.startup_recent_days', type: 'int', min: 0, max: 3650, label: '启动时只增量最近 N 天变过的源（0=不限）' },
   { path: 'project_index.auto_register', type: 'bool', label: '自动登记会话所在项目' },
   { path: 'project_index.auto_index', type: 'bool', label: '登记后自动索引项目文档' },
   { path: 'project_index.recall_scoped', type: 'bool', label: '向量检索按项目隔离（推荐）' },
@@ -200,6 +233,13 @@ export const LIMITS = [
   { path: 'handoff.max_chars', type: 'int', min: 120, max: 2000, label: '开场简报字数上限' },
   { path: 'handoff.auto_archive', type: 'bool', label: '自动归档会话（供开场简报使用）' },
   { path: 'handoff.archive_interval_min', type: 'int', min: 15, max: 1440, label: '归档检查间隔（分钟）' },
+  // 分级记忆（S3a）：只读判档 + 建议模式，不会自动改档/自动降档。
+  { path: 'memory_tiers.enabled', type: 'bool', label: '分级记忆（使用痕迹 + 档位建议）' },
+  { path: 'memory_tiers.hot_days', type: 'int', min: 1, max: 3650, label: '冷热分界（天，30 天内算热）' },
+  { path: 'memory_tiers.auto_demote', type: 'bool', label: '自动降档（固定关闭，只能手动批准）' },
+  { path: 'memory_tiers.trace_file', type: 'str', label: '使用痕迹文件名（数据目录根下）' },
+  { path: 'memory_tiers.suggest_top', type: 'int', min: 1, max: 200, label: '建议清单最多列几个源' },
+  { path: 'memory_tiers.hot_max_chunks', type: 'int', min: 100, max: 200000, label: '热源正文体积上限（块，超过改用文件卡）' },
   { path: 'service.threads', type: 'int', min: 1, max: 32, label: '推理线程数' },
   { path: 'service.port', type: 'int', min: 1024, max: 65535, label: '服务端口' },
   { path: 'service.start_timeout_sec', type: 'int', min: 10, max: 600, label: '启动超时（秒）' },
@@ -249,7 +289,8 @@ export function setPath(object, path, value) {
   cursor[keys[keys.length - 1]] = value
 }
 
-/** Read the config file; returns { config, path, error, raw } and never throws. */
+
+/** Read the config file; returns { config, path, error, raw, migratedAutoArchive } and never throws. */
 export async function readConfig() {
   const path = configPath()
   let raw = null
@@ -260,10 +301,13 @@ export async function readConfig() {
     error = caught instanceof Error ? caught.message : String(caught)
   }
   const config = deepMerge(clone(DEFAULTS), raw || {})
+  // 隐私收敛迁移：auto_archive 默认改 false 之后，文件里**没写**这一项的老用户按旧行为补 true
+  // （只改内存里的 config，不落盘；用户下次保存设置时才变成显式）。新装没有 raw，走新默认 false。
+  const migratedAutoArchive = migrateImplicitAutoArchive(config, raw).migrated
   // 空值 = 没配过：第一次运行时把探测结果落成具体路径，这样 Python 侧不用再猜。
   if (!config.data_dir) config.data_dir = defaultDataDir()
   if (!config.python) config.python = firstExistingPython()
-  return { config, path, raw, error }
+  return { config, path, raw, error, migratedAutoArchive }
 }
 
 async function fileSize(path) {
@@ -326,6 +370,14 @@ export function normalizePatch(input) {
       setPath(patch, path, value)
       continue
     }
+    if (limit.type === 'str') {
+      const text = typeof value === 'string' ? value.trim() : ''
+      if (!text) throw new Error(`${limit.label} 不能为空`)
+      if (text.length > 64) throw new Error(`${limit.label} 最多 64 个字符`)
+      if (/[\\/]/.test(text) || text === '.' || text === '..') throw new Error(`${limit.label} 只能是文件名，不能带路径`)
+      setPath(patch, path, text)
+      continue
+    }
     const number = typeof value === 'number' ? value : Number(value)
     if (!Number.isFinite(number)) throw new Error(`${limit.label} 必须是数字`)
     if (!Number.isInteger(number) && limit.type === 'int') throw new Error(`${limit.label} 必须是整数`)
@@ -337,6 +389,10 @@ export function normalizePatch(input) {
   const k = getPath(patch, 'search.k')
   const candidates = getPath(patch, 'search.candidates')
   if (k != null && candidates != null && candidates < k) throw new Error('候选池大小不能小于每次返回条数')
+  // 设计原则 D3：降档只建议、不自动执行。键位保留，但写 true 直接拒绝。
+  if (getPath(patch, 'memory_tiers.auto_demote') === true) {
+    throw new Error('自动降档固定关闭：降档只能通过「分级记忆 → 建议模式」逐条手动批准')
+  }
   return { patch, warnings }
 }
 

@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { cliPath, configPath, engineDir, pythonCandidates, readConfig } from './config.js'
+import { recordAutoHits } from './memory-tiers.js'
+import { serviceToken } from './service-token.js'
 
 /**
  * Thin bridge to the local Python engine.
@@ -88,8 +90,14 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
           PYTHONIOENCODING: 'utf-8',
           PYTHONUTF8: '1',
           PYTHONUNBUFFERED: '1',
-          // 让 Python 服务盯着 DSH 宿主进程：DSH 退出后服务自动关闭，避免空闲驻留。
-          VECTOR_MEMORY_WATCH_PID: String(process.pid),
+          // M1-watchpid：**不再**往子进程注入 VECTOR_MEMORY_WATCH_PID。
+          // 以前这里恒等于 DSH 宿主 pid，引擎侧的 ensure_service(env) 就照单全收去 /watch，
+          // 索引收尾时还会把「跟随宿主」还回去 —— 于是服务生死重新绑死在一个随时会退出的
+          // 进程上（hu 补索引失败、41 分钟慢跑被杀都是这条路径）。现在宿主身份只从显式的
+          // startService(cfg,{watchPid}) 传下去（serve --start --watch-pid），
+          // 其它任何 CLI 子进程都不带宿主 pid，服务端的自动回收靠空闲退出。
+          // 顺带清掉父进程环境里可能残留的旧值，避免孙子进程继承到过期的 pid。
+          VECTOR_MEMORY_WATCH_PID: '',
         },
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -132,10 +140,13 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
       }
       signal.addEventListener('abort', onAbort, { once: true })
     }
-    timer = setTimeout(() => {
-      kill()
-      finish(reject, new Error(`向量引擎超时（${Math.round(timeoutMs / 1000)}s）：${args.slice(0, 2).join(' ')}`))
-    }, Math.max(5000, timeoutMs))
+    // timeoutMs <= 0 表示不限（大源首次索引可能跑很久）：不设定时器，只能靠取消或进程退出收尾。
+    if (Number(timeoutMs) > 0) {
+      timer = setTimeout(() => {
+        kill()
+        finish(reject, new Error(`向量引擎超时（${Math.round(timeoutMs / 1000)}s）：${args.slice(0, 2).join(' ')}`))
+      }, Math.max(5000, timeoutMs))
+    }
 
     const stdoutLines = splitLines(onLine)
     child.stdout?.on('data', (chunk) => {
@@ -212,6 +223,14 @@ function releaseGate() {
 }
 
 export async function httpJson(cfg, path, { method = 'GET', body, timeoutMs = 2500, signal = null } = {}) {
+  // SEC-03：除 /health 外的端点要 header X-Vector-Token（服务端 token 在 <data_dir>/service.token）。
+  // 新服务 + 老客户端会 401，必须两边一起升级；老服务不校验，多带这个 header 无副作用。
+  const needsAuth = !path.startsWith('/health')
+  const headers = body === undefined ? {} : { 'content-type': 'application/json' }
+  if (needsAuth) {
+    const token = await serviceToken(cfg)
+    if (token) headers['x-vector-token'] = token
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), Math.max(200, timeoutMs))
   // 外部取消也要立刻断掉请求：只靠超时的话，调用方 1500ms 的预算是摆设（审计 HOST-03）。
@@ -230,12 +249,26 @@ export async function httpJson(cfg, path, { method = 'GET', body, timeoutMs = 25
     if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', forwardAbort, { once: true })
   }
   try {
-    const response = await fetch(`${serviceUrl(cfg)}${path}`, {
-      method,
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: controller.signal,
-    })
+    const attempt = () =>
+      fetch(`${serviceUrl(cfg)}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      })
+    let response = await attempt()
+    if (needsAuth && response.status === 401) {
+      // 服务刚拉起/换了 token 的那一瞬间会 401：重读一次 token 再试一次（只重试一次）。
+      try {
+        await response.body?.cancel?.()
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 200))
+      const fresh = await serviceToken(cfg, { retryDelayMs: 0 })
+      if (fresh) headers['x-vector-token'] = fresh
+      response = await attempt()
+    }
     let data = null
     try {
       data = await response.json()
@@ -279,10 +312,22 @@ export async function shutdown(cfg) {
   }
 }
 
-/** Start the resident service and wait until the embedding model is ready. */
-export async function startService(cfg, { onLine, signal, timeoutMs } = {}) {
+/**
+ * Start the resident service and wait until the embedding model is ready.
+ *
+ * `watchPid` 默认为**当前进程**（DSH 宿主）：服务只跟随「明确启动它的那个宿主」。
+ * 传 0 / null 表示不带绑定（--no-watch），服务只靠空闲退出回收 —— 给
+ * 「不是我启动的、也不该由我负责关闭」的场景用。
+ */
+export async function startService(cfg, { onLine, signal, timeoutMs, watchPid } = {}) {
   const budget = Math.max(30000, Number(cfg?.service?.start_timeout_sec || 90) * 1000 + 15000)
-  const { code, stdout, stderr } = await runCli(cfg, ['serve', '--start'], {
+  const pid = watchPid === undefined ? process.pid : Number(watchPid) || 0
+  const args = ['serve', '--start']
+  // --watch-pid 走 CLI 参数而不是环境变量：vsearch.py 里 serve --start 是**立即返回**的
+  // （它只负责把守护进程拉起来），绑定随参数一起写进命令行，改一行就能改，不用碰子进程 env。
+  if (pid > 0) args.push('--watch-pid', String(pid))
+  else args.push('--no-watch')
+  const { code, stdout, stderr } = await runCli(cfg, args, {
     timeoutMs: timeoutMs || budget,
     signal,
     onLine,
@@ -312,7 +357,10 @@ export function stopServiceSync({ timeoutMs = 6000 } = {}) {
     } catch {
       cfg = {}
     }
-    const result = spawnSync(pythonPath(cfg), [cli, '--config', configPath(), 'serve', '--stop'], {
+    // --if-watch-pid：只关掉「自己认领的」那一个服务实例。
+    // 任何导入插件的进程（测试套件、脚本、另一个宿主）退出时都不能误杀别人的服务
+    // （2026-11-26 取证：测试套件靠这条路径静默杀掉现役 8479 共 6 次）。
+    const result = spawnSync(pythonPath(cfg), [cli, '--config', configPath(), 'serve', '--stop', '--if-watch-pid', String(process.pid)], {
       cwd: engineDir(),
       timeout: timeoutMs,
       windowsHide: true,
@@ -343,7 +391,7 @@ export async function waitServiceDown(cfg, { timeoutMs = 8000, intervalMs = 300,
  * （端口还没释放、python 冷启动被挤、模型加载超时）就会把服务留在「关着」的状态，
  * 而下一轮守护要等 60 秒。这里做成「健康就返回、半死就先关再起、失败退避重试」。
  */
-export async function ensureService(cfg, { attempts = 3, log = () => {}, onLine, healthFn = health, startFn = startService, stopFn = stopService, waitFn = waitReady } = {}) {
+export async function ensureService(cfg, { attempts = 3, log = () => {}, onLine, healthFn = health, startFn = startService, stopFn = stopService, waitFn = waitReady, watchPid } = {}) {
   // 同一时刻只允许一个「拉起」流程在跑：守护 tick、预热任务、内存看守都可能同时触发，
   // 并发拉起会把正在加载模型的进程反复杀掉重来（实测会陷入永远 embed=false 的循环）。
   if (ENSURE_INFLIGHT) return ENSURE_INFLIGHT
@@ -364,7 +412,7 @@ export async function ensureService(cfg, { attempts = 3, log = () => {}, onLine,
             await stopFn(cfg)
             await waitServiceDown(cfg, { healthFn })
           }
-          const started = await startFn(cfg, { onLine })
+          const started = await startFn(cfg, watchPid === undefined ? { onLine } : { onLine, watchPid })
           if (started?.embed) return started
           const ready = await waitFn(cfg, { timeoutMs: loadBudget })
           if (ready) return ready
@@ -440,6 +488,9 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
     const echoed = data && typeof data.query === 'string' ? data.query === String(query ?? '') : true
     if (data && Array.isArray(data.hits) && echoed) {
       if (process.env.VM_DEBUG) console.error('[engine.search] 服务端', serviceUrl(conf), 'k=', k, 'hits=', data.hits.length, 'first=', data.hits[0]?.path, 'srvMs=', data.info?.ms)
+      // S3a 使用痕迹：这里按源聚合命中，但只记「自动命中」（不升温）。
+      // 显式使用（展开/点开/标星）由 routes 的 /tiers/mark 记录。
+      recordAutoHits(conf, data.hits)
       return data
     }
   } catch (error) {
@@ -464,17 +515,40 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
   const cliTimeoutMs = Math.max(5000, Math.min(240000, Number(timeoutMs) * 2 || 240000))
   const { code, stdout, stderr } = await runCli(conf, args, { timeoutMs: cliTimeoutMs, signal })
   if (code !== 0) throw new Error(`检索失败（exit ${code}）：${(stderr || stdout).slice(-400)}`)
-  return parseJsonOutput(stdout, '检索')
+  const parsed = parseJsonOutput(stdout, '检索')
+  // S3a 使用痕迹：CLI 回退路径同样只记自动命中，不升温。
+  recordAutoHits(conf, parsed?.hits)
+  return parsed
 }
 
-export async function buildIndex(cfg, { force = false, only = null, onLine, signal } = {}) {
+/** 索引超时的默认值（秒）：与旧版写死的 1800000ms 一致。 */
+export const DEFAULT_INDEX_TIMEOUT_SEC = 1800
+
+/**
+ * 索引超时（毫秒）。配置 `index.timeoutSec`：0 = 不限（返回 0，runCli 不设定时器）。
+ * 抽成纯函数是为了单测能直接断言映射，不必启动引擎。
+ */
+export function indexTimeoutMs(config) {
+  const raw = config?.index?.timeoutSec
+  const sec = raw == null ? DEFAULT_INDEX_TIMEOUT_SEC : Number(raw)
+  if (!Number.isFinite(sec) || sec <= 0) return 0
+  return Math.round(sec * 1000)
+}
+
+export async function buildIndex(cfg, { force = false, only = null, files = null, onLine, signal } = {}) {
   const conf = await resolveConfig(cfg)
   const args = ['index', '--json']
   if (force) args.push('--force')
   // only: 只更新这些源（项目标签或源名），其余源的块原样保留 —— 给"只索引某个项目"用。
   const onlyList = Array.isArray(only) ? only.filter(Boolean) : only ? [only] : []
   if (onlyList.length) args.push('--only', onlyList.join(','))
-  const { code, stdout, stderr } = await runCli(conf, args, { timeoutMs: 1800000, onLine, signal })
+  // files: 只重建这些文件/目录（S3b 展开②）—— 必须整体一次构建，且与 --force/--only 互斥（引擎侧会拒绝）。
+  const fileList = Array.isArray(files) ? files.filter(Boolean) : files ? [files] : []
+  if (fileList.length) {
+    args.push('--files')
+    for (const file of fileList) args.push(String(file))
+  }
+  const { code, stdout, stderr } = await runCli(conf, args, { timeoutMs: indexTimeoutMs(conf), onLine, signal })
   if (code !== 0) throw new Error(`索引失败（exit ${code}）：${(stderr || stdout).slice(-600)}`)
   return parseJsonOutput(stdout, '索引')
 }
@@ -492,6 +566,13 @@ export function normalizeHits(raw) {
     if (Number.isFinite(bm25)) out.bm25 = bm25
     if (hit?.src) out.source = String(hit.src)
     if (hit?.path) out.path = String(hit.path)
+    // S3b C1：kind 一路带到自动召回/工具返回，否则 file_card / catalog_card 会被当成正文。
+    if (hit?.kind) out.kind = String(hit.kind)
+    // abs：meta 行里的绝对路径（目录卡的 abs 是源 root；展开读原文用 path=label/rel 即可，abs 只是备查）。
+    if (hit?.abs) out.abs = String(hit.abs)
+    const cardFiles = Number(hit?.card_files)
+    if (Number.isFinite(cardFiles)) out.cardFiles = cardFiles
+    if (hit?.source_mode) out.sourceMode = String(hit.source_mode)
     if (hit?.heading) out.heading = String(hit.heading)
     const line = Number(hit?.line)
     if (Number.isInteger(line)) out.line = line

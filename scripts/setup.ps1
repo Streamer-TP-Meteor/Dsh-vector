@@ -8,12 +8,16 @@
     Python engine's dependencies (CPU only), optionally pre-downloads the
     embedding model, writes engine/config.json, and runs a self-check.
 
+    Since 3.1.0 engine/config.json is only the *install-machine snapshot*.
+    The plugin uses ~/.dsh/vector-memory/config.json, which it seeds from
+    engine/config.template.json on first start and never overwrites.
+
     It does not: run as administrator, modify PATH, install anything
     system-wide, or touch other applications. Everything it creates lives under
     this plugin folder and the data directory you choose.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -DataDir D:\vector-memory-data -ModelsDir D:\vector-memory-models
+    powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -DataDir <数据目录> -ModelsDir <模型目录>
 
 .EXAMPLE
     # Minimal: no model download now (the engine will fetch it on first use).
@@ -38,6 +42,7 @@ $ConfigPath = Join-Path $EngineDir 'config.json'
 $VenvDir = Join-Path $PluginDir '.venv'
 $VenvPy = Join-Path $VenvDir 'Scripts\python.exe'
 $ReqFile = Join-Path $PSScriptRoot 'requirements.txt'
+$PinFile = Join-Path (Join-Path $PluginDir 'engine') 'requirements.txt'
 $Downloader = Join-Path $PSScriptRoot 'download_models.py'
 
 function Step($message) { Write-Host ''; Write-Host "==> $message" -ForegroundColor Cyan }
@@ -95,6 +100,7 @@ if (-not $SkipInstall) {
     }
     & $VenvPy -m pip install -r $ReqFile
     if ($LASTEXITCODE -ne 0) { Fail 'dependency installation failed' }
+    if (Test-Path $PinFile) { Warn "engine/requirements.txt pins this release was tested on; see it if a floor above drifts" }
     $versions = (& $VenvPy -c 'import numpy, torch, transformers, sentence_transformers as st; print(numpy.__version__, torch.__version__, transformers.__version__, st.__version__)') -join ' '
     Ok "numpy / torch / transformers / sentence-transformers = $versions"
 } else {

@@ -13,6 +13,10 @@ import { defaultDataDir, readConfig } from './config.js'
 
 const MAX_EXCERPT = 900
 const MAX_CARDS = 60
+// S3b C1：文件卡 / 目录卡是「目录级摘要」（正文没切块），单独给很小的扫描上限。
+// 它们不占正文的 10 条名额，也不参与会话卡的去重/限额 —— 旧行为（card 专指会话卡）一点不动。
+const MAX_FILE_CARDS = 12
+const MAX_CATALOG_CARDS = 6
 
 function walkMd(dir, out = []) {
   let entries = []
@@ -96,6 +100,54 @@ export function transcriptExcerpt(file, query, { maxChars = MAX_EXCERPT } = {}) 
 }
 
 /**
+ * 引擎命中 → 检索结果条目（S3b C1）。
+ *
+ * 只做「分类 + 护栏」，语义上完全兼容旧版：
+ *   · rel 落在 会话卡片/ 或 cards/ 下的一律是 card（会话卡），sessionId 去重、最多 MAX_CARDS 张；
+ *   · 引擎明说 kind=file_card / catalog_card 的进新桶，各自小上限；
+ *   · 其余（含没有 kind 的旧引擎）仍是 doc。
+ * 新桶只跳过多余的卡，不会提前 break —— 否则会把后面的文档命中一起丢掉。
+ * @param {object[]} vectorHits 引擎原始命中
+ * @param {Set<string>} [seenSessions] 归档通道还要接着用它去重，所以由调用方传入
+ */
+export function mapVectorHits(vectorHits, seenSessions = new Set()) {
+  const results = []
+  const counts = { card: 0, file_card: 0, catalog_card: 0 }
+  for (const hit of vectorHits || []) {
+    const rel = String(hit?.path || '')
+    const hitKind = String(hit?.kind || 'body')
+    const isCard = rel.includes('会话卡片/') || rel.startsWith('cards/')
+    const kind = isCard ? 'card' : hitKind === 'file_card' ? 'file_card' : hitKind === 'catalog_card' ? 'catalog_card' : 'doc'
+    const sessionId = isCard ? basename(rel.split(':')[0], '.md') : ''
+    if (isCard && sessionId) {
+      if (seenSessions.has(sessionId)) continue
+    }
+    if (kind === 'file_card' && counts.file_card >= MAX_FILE_CARDS) continue
+    if (kind === 'catalog_card' && counts.catalog_card >= MAX_CATALOG_CARDS) continue
+    if (isCard && sessionId) seenSessions.add(sessionId)
+    results.push({
+      kind,
+      path: rel,
+      score: Number(hit?.score || 0),
+      cos: Number.isFinite(Number(hit?.cos)) ? Number(hit.cos) : null,
+      snippet: String(hit?.snippet || '').slice(0, 300),
+      // 文件卡的 abs 是文件绝对路径，目录卡是源 root；旧引擎没有这两个字段时给空值。
+      // 注意：engine.search 返回的已经是 normalizeHits 处理过的（源名在 source 上），src 是原始命中字段名。
+      abs: String(hit?.abs || ''),
+      src: String(hit?.src || hit?.source || ''),
+      cardFiles: Number(hit?.card_files ?? hit?.cardFiles ?? 0) || 0,
+      sessionId,
+      project: '',
+      no: Number(hit?.no || 0) || Number(hit?.line || 0) || 0,
+    })
+    counts[kind] += 1
+    // 与旧版一致：第 60 张会话卡之后就收手（旧版是 push 完立刻 break）。
+    if (counts.card >= MAX_CARDS) break
+  }
+  return results
+}
+
+/**
  * 主检索：先语义（向量），不够再字面（归档），卡片命中自动取原文。
  * @param {object} options
  * @param {string} options.query
@@ -106,7 +158,7 @@ export function transcriptExcerpt(file, query, { maxChars = MAX_EXCERPT } = {}) 
 export async function retrieve({ query, k = 5, srcs = null, expand = true, searchImpl, transcriptsImpl, log = () => {}, vectorTimeoutMs = 16000 } = {}) {
   const started = Date.now()
   const text = String(query || '').trim()
-  if (!text) return { query: '', ms: 0, results: [], docs: [], cards: [], archive: [], errors: ['空查询'] }
+  if (!text) return { query: '', ms: 0, results: [], docs: [], fileCards: [], catalogCards: [], cards: [], archive: [], errors: ['空查询'] }
   // 配置读失败不能连带整次检索失败：退回默认数据目录，至少归档通道还能用。
   let config = null
   try {
@@ -194,28 +246,9 @@ export async function retrieve({ query, k = 5, srcs = null, expand = true, searc
     ? (await runVectorChannel(Math.min(6000, vectorTimeoutMs))).hits
     : firstAttempt.hits
 
-  const results = []
+  // 向量命中：分类 + 护栏（会话卡去重/限额在函数里，归档通道接下来复用同一个 seenSessions）。
   const seenSessions = new Set()
-  for (const hit of vectorHits) {
-    const rel = String(hit?.path || '')
-    const isCard = rel.includes('会话卡片/') || rel.startsWith('cards/')
-    const sessionId = isCard ? basename(rel.split(':')[0], '.md') : ''
-    if (isCard && sessionId) {
-      if (seenSessions.has(sessionId)) continue
-      seenSessions.add(sessionId)
-    }
-    results.push({
-      kind: isCard ? 'card' : 'doc',
-      path: rel,
-      score: Number(hit?.score || 0),
-      cos: Number.isFinite(Number(hit?.cos)) ? Number(hit.cos) : null,
-      snippet: String(hit?.snippet || '').slice(0, 300),
-      sessionId,
-      project: '',
-      no: Number(hit?.no || 0) || Number(hit?.line || 0) || 0,
-    })
-    if (results.filter((r) => r.kind === 'card').length >= MAX_CARDS) break
-  }
+  const results = mapVectorHits(vectorHits, seenSessions)
   for (const hit of archiveHits) {
     const sessionId = String(hit?.sessionId || '')
     if (sessionId && seenSessions.has(sessionId)) continue
@@ -256,7 +289,9 @@ export async function retrieve({ query, k = 5, srcs = null, expand = true, searc
     if (item.kind === 'card' && !item.file) item.file = join(cardsDir, item.path.split(':')[0].replace(/^会话卡片[\\/]/, ''))
   }
 
-  log(`检索「${text.slice(0, 30)}」→ 文档 ${grouped.docs.length} / 卡片 ${grouped.cards.length} / 归档 ${grouped.archive.length}，${Date.now() - started}ms`)
+  log(
+    `检索「${text.slice(0, 30)}」→ 文档 ${grouped.docs.length} / 文件卡 ${grouped.fileCards.length} / 目录卡 ${grouped.catalogCards.length} / 卡片 ${grouped.cards.length} / 归档 ${grouped.archive.length}，${Date.now() - started}ms`,
+  )
   return { query: text, ms: Date.now() - started, ...grouped, errors, transcriptsRoot, cardsRoot }
 }
 
@@ -267,8 +302,9 @@ export async function retrieve({ query, k = 5, srcs = null, expand = true, searc
  * 而文档的 cos 常常 0.6–0.75，一混排就把会话挤到后面，「找到那次会话」的 Recall@3
  * 从 88%（只用归档）掉到 60%；按通道轮转又变成文档永远第一，Recall@1 只剩 4%。
  *
- * 所以模型侧看到的是三个分区：文档 / 会话卡片 / 归档全文。
+ * 所以模型侧看到的是分通道分区：文档 / 文件卡 / 目录卡 / 会话卡片 / 归档全文。
  * 每个分区内部按自己的分数排，互不侵占地盘；谁的问题找谁的分区。
+ * S3b C1：文件卡与目录卡是「目录级摘要」，只给很小份额（≤3 / ≤2 条），正文的 10 条名额不动。
  */
 export function groupResults(results, limit = 5) {
   const normalized = results.slice()
@@ -281,11 +317,14 @@ export function groupResults(results, limit = 5) {
     item.rank = Math.round(quality * 1000) / 1000
   }
 
-  const prefer = { card: 0, archive: 1, doc: 2 }
+  // 同分时的稳定次序：卡 > 归档 > 正文（file_card/catalog_card 是附表，排正文之后）
+  const prefer = { card: 0, archive: 1, doc: 2, file_card: 3, catalog_card: 4 }
   normalized.sort((a, b) => (b.rank || 0) - (a.rank || 0) || prefer[a.kind] - prefer[b.kind])
 
   const seen = new Set()
   const docs = []
+  const fileCards = []
+  const catalogCards = []
   const cards = []
   const archive = []
   const seenSession = new Set()
@@ -301,6 +340,10 @@ export function groupResults(results, limit = 5) {
       if (item.sessionId && seenSession.has(item.sessionId)) continue
       if (item.sessionId) seenSession.add(item.sessionId)
       archive.push(item)
+    } else if (item.kind === 'file_card') {
+      fileCards.push(item)
+    } else if (item.kind === 'catalog_card') {
+      catalogCards.push(item)
     } else {
       docs.push(item)
     }
@@ -309,15 +352,28 @@ export function groupResults(results, limit = 5) {
   const docLimit = Math.max(1, Math.min(10, limit))
   const sessionLimit = Math.max(1, Math.min(10, limit))
   const outDocs = docs.slice(0, docLimit)
+  // 卡只是补充线索，份额必须小于正文（正文 10 条名额不受影响）。
+  const outFileCards = fileCards.slice(0, Math.min(3, docLimit))
+  const outCatalogCards = catalogCards.slice(0, Math.min(2, docLimit))
   const outCards = cards.slice(0, Math.max(1, Math.round(sessionLimit / 2)))
   const outArchive = archive.slice(0, sessionLimit)
-  return { docs: outDocs, cards: outCards, archive: outArchive, results: [...outDocs, ...outCards, ...outArchive] }
+  return {
+    docs: outDocs,
+    fileCards: outFileCards,
+    catalogCards: outCatalogCards,
+    cards: outCards,
+    archive: outArchive,
+    // results 保持旧的三段顺序语义（文档在前、卡/归档在后），供自动召回/简版复用。
+    results: [...outDocs, ...outFileCards, ...outCatalogCards, ...outCards, ...outArchive],
+  }
 }
 
 /** 把结果渲染成给模型看的文本（工具返回值）。 */
 export function renderResults(payload, { maxChars = 3600 } = {}) {
-  const { query, docs = [], cards = [], archive = [], ms, errors } = payload
-  const lines = [`【统一检索】「${query}」${ms}ms · 文档 ${docs.length} · 会话卡片 ${cards.length} · 归档全文 ${archive.length}`]
+  const { query, docs = [], fileCards = [], catalogCards = [], cards = [], archive = [], ms, errors } = payload
+  const lines = [
+    `【统一检索】「${query}」${ms}ms · 文档 ${docs.length} · 文件卡 ${fileCards.length} · 目录卡 ${catalogCards.length} · 会话卡片 ${cards.length} · 归档全文 ${archive.length}`,
+  ]
   if (errors?.length) lines.push(`部分通道失败：${errors.join('；')}`)
   let used = 0
   const push = (text) => {
@@ -326,23 +382,56 @@ export function renderResults(payload, { maxChars = 3600 } = {}) {
     lines.push(text)
     return true
   }
+  const safe = (value) => String(value ?? '').replace(/"/g, "'")
   const renderItem = (item, i) => {
-    const label = item.kind === 'card' ? '会话卡片' : item.kind === 'archive' ? '归档全文' : '文档'
+    const label =
+      item.kind === 'card' ? '会话卡片'
+      : item.kind === 'archive' ? '归档全文'
+      : item.kind === 'file_card' ? '文件卡'
+      : item.kind === 'catalog_card' ? '目录卡·冷项目'
+      : '文档'
     const chunk = [`${i + 1}. [${label}] ${item.path}${item.cos != null ? ` · cos ${item.cos.toFixed(2)}` : ''}`]
     if (item.title) chunk.push(`   标题：${item.title}`)
     if (item.snippet) chunk.push(`   摘要：${item.snippet.replace(/\s+/g, ' ').slice(0, 240)}`)
+    if (item.cardFiles) chunk.push(`   含 ${item.cardFiles} 个文件`)
+    // 卡只有目录级摘要，正文要模型自己按需展开 —— 把确切调用写好，省一次犹豫。
+    if (item.kind === 'file_card') chunk.push(`   展开正文：vmemory_expand(path="${safe(item.path)}")`)
+    if (item.kind === 'catalog_card') {
+      const name = String(item.src || '').trim() || safe(String(item.path || '').split('/')[0] || '')
+      chunk.push(`   要正文：vmemory_expand(scope="source", name="${safe(name)}")`)
+      chunk.push('   （该项目正文未建索引：会起一次索引任务，分钟级，可在设置页取消）')
+    }
     if (item.excerpt) chunk.push(`   原文（${item.excerpt.file}:${item.excerpt.line}）：${item.excerpt.text.replace(/\s+/g, ' ').slice(0, MAX_EXCERPT)}`)
     return chunk.join('\n')
   }
-  const section = (title, items) => {
+  // 卡段单独的子预算：没有它，12+6 张卡的目录行会把正文和归档全挤掉。
+  const cardBudget = Math.min(900, Math.max(0, Math.floor(maxChars / 4)))
+  let cardUsed = 0
+  let cardsDropped = 0
+  const section = (title, items, { card = false } = {}) => {
     if (!items.length) return
     push(title)
-    items.forEach((item, i) => push(renderItem(item, i)))
+    items.forEach((item, i) => {
+      const chunk = renderItem(item, i)
+      if (card && cardUsed + chunk.length + 1 > cardBudget) {
+        cardsDropped += 1
+        return
+      }
+      if (!push(chunk)) {
+        if (card) cardsDropped += 1
+        return
+      }
+      if (card) cardUsed += chunk.length + 1
+    })
   }
   section('— 文档 / 记忆（文档里怎么写的）—', docs)
+  section('— 项目文件卡（只有标题+大纲；正文按需展开）—', fileCards, { card: true })
+  section('— 项目目录卡（冷项目：正文未索引）—', catalogCards, { card: true })
+  if (cardsDropped > 0) push(`（还有 ${cardsDropped} 张卡未列出；可用 vmemory_search 定位后再 vmemory_expand）`)
   section('— 历史会话 · 摘要卡片（当时聊了什么）—', cards)
   section('— 历史会话 · 归档原文（精确匹配）—', archive)
   push('引用前请按上面的路径与行号核对原文；没搜到就直说没搜到，不要编。')
+  push('文件卡/目录卡只是目录级摘要，引用细则前先用 vmemory_expand 取正文。')
   return lines.join('\n')
 }
 
@@ -353,11 +442,16 @@ export async function retrieveBrief({ query, k = 3, srcs = null, searchImpl, tra
   if (!top.length) return { text: '', payload }
   const body = top
     .map((item, i) => {
-      const label = item.kind === 'card' ? '会话卡片' : item.kind === 'archive' ? '归档' : '文档'
+      const label =
+        item.kind === 'card' ? '会话卡片'
+        : item.kind === 'archive' ? '归档'
+        : item.kind === 'file_card' ? '文件卡'
+        : item.kind === 'catalog_card' ? '目录卡'
+        : '文档'
       return `${i + 1}. [${label}] ${item.path}${item.snippet ? ` — ${item.snippet.replace(/\s+/g, ' ').slice(0, 150)}` : ''}`
     })
     .join('\n')
   return { text: body, payload }
 }
 
-export const __retrieveTest = { MAX_EXCERPT, MAX_CARDS, createTranscriptIndex }
+export const __retrieveTest = { MAX_EXCERPT, MAX_CARDS, MAX_FILE_CARDS, MAX_CATALOG_CARDS, createTranscriptIndex }

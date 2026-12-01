@@ -3,8 +3,11 @@
 
 Used by scripts/setup.ps1, but it also works on its own:
 
-    python scripts/download_models.py --embed Qwen/Qwen3-Embedding-0.6B \
-        --dest D:\\vector-memory-models --mirror https://hf-mirror.com
+    python scripts/download_models.py --dest <模型目录> --mirror https://hf-mirror.com
+
+Both repo ids default to what engine/config.template.json expects
+(Qwen/Qwen3-Embedding-0.6B, and Qwen/Qwen3-Reranker-0.6B for --rerank),
+so normally --dest is the only argument you need.
 
 Downloading at install time is optional: if the models are absent, the engine
 falls back to the Hugging Face repo id and downloads them on first use (with the
@@ -19,7 +22,11 @@ import sys
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--embed", default="Qwen/Qwen3-Embedding-0.6B")
-    ap.add_argument("--rerank", default="", help="可留空：重排模型是可选组件")
+    ap.add_argument(
+        "--rerank",
+        default="",
+        help="可选：重排模型。留空则不下载；引擎会按 config 里的 models.rerank 处理（本地目录或 HF 仓库 id）",
+    )
     ap.add_argument("--dest", required=True, help="模型落地目录")
     ap.add_argument("--mirror", default="", help="例如 https://hf-mirror.com")
     ap.add_argument(
@@ -69,7 +76,10 @@ def main():
         )
         print("[models] %s done: %.1f MB" % (kind, size / 1048576.0))
 
-    print("[models] all done. 把这两个路径填进 config.json 的 models.embed / models.rerank 即可。")
+    print(
+        "[models] done. 把生成目录填进配置的 models.embed / models.rerank 即可"\
+        "（setup.ps1 会替你做这一步；手工配置时注意配置在 ~/.dsh/vector-memory/config.json）。"
+    )
 
 
 if __name__ == "__main__":

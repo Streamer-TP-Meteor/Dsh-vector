@@ -1,10 +1,11 @@
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join, basename } from 'node:path'
 import { defaultDataDir, readConfig } from './config.js'
-import { buildIndex, normalizeHits, parseJsonOutput, runCli, search } from './engine.js'
+import { normalizeHits, parseJsonOutput, runCli, search } from './engine.js'
 import { buildState } from './state.js'
-import { startJob } from './jobs.js'
+import { startIndexTask } from './supervisor.js'
 import { renderResults, retrieve } from './retrieve.js'
+import { expandFiles, expandSource, readSourceFile, renderExpandedIndex } from './expand.js'
 
 /** 把一个可能带多行 traceback 的错误压成「最后一行 + 截断」，对模型友好。 */
 function lastLine(message) {
@@ -180,7 +181,7 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
     name: 'vmemory_index',
     description:
       'Incrementally re-index the local vector memory (memory/*.md and project notes). Only changed files are re-embedded, so it usually takes seconds. ' +
-      'Call it after writing memory files. force=true rebuilds everything (slow, ~4 min on CPU).',
+      'Call it after writing memory files. force=true rebuilds everything from scratch: on this machine that is ~8.5k chunks and realistically 35–120 minutes on CPU, so only use it when the index is actually corrupt.',
     parameters: {
       type: 'object',
       properties: {
@@ -200,33 +201,29 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
           seconds: { type: 'number' },
         },
       },
-      render: (args, value) => textBlocks(
-        [
+      render: (args, value) => {
+        const lines = [
           `Index updated: ${value.files} file(s), ${value.chunks} chunk(s)`,
           `new ${value.new}, reused ${value.reused}, ${value.dim}-dim, ${Number(value.seconds).toFixed(1)}s`,
-        ].join('\n'),
-      ),
+        ]
+        if (Array.isArray(value.failed) && value.failed.length) {
+          lines.push(`failed source(s): ${value.failed.map((item) => item.label || item.name).join(', ')}`)
+        }
+        return textBlocks(lines.join('\n'))
+      },
     },
     execute: async (args) => {
       const { config } = await readConfig()
-      // 走 jobs 的单飞队列，而不是直接 buildIndex：直接跑会绕开「一次只允许一个任务」的保护，
-      // 与索引任务并发时 vindex 的写盘没有锁，取消一个任务就能把另一个正在写的索引打断（审计 PY-01/STB-01）。
-      const started = startJob({
-        kind: 'index',
-        label: args.force === true ? '重建索引（force）' : '更新索引（工具调用）',
-        runner: async ({ log: jobLog, signal }) => {
-          const stats = await buildIndex(config, {
-            force: args.force === true,
-            signal,
-            onLine: (line) => jobLog(line),
-          })
-          jobLog(`索引完成：${stats?.chunks ?? '?'} 块 / ${stats?.files ?? '?'} 文件`)
-          return stats
-        },
-      })
+      const force = args.force === true
+      const label = force ? '重建索引（force）' : '更新索引（工具调用）'
+      // F1：工具和设置页按钮走同一条路——supervisor 的 startIndexTask 在一个任务里
+      // 逐源索引（单个源失败不连坐），底层仍是 jobs 的单飞队列（PY-01/STB-01 的串行保护不动）。
+      // F5：这里不再有「调度层不可用」的降级分支——startIndexTask 是静态 import 的，
+      // 不存在动态导入失败的可能；留着只会变成永不触发的死代码。
+      const started = startIndexTask(config, { force, label })
       if (!started.ok) {
         log(`vmemory_index 排队失败：${started.error}`)
-        return { ok: false, busy: true, error: lastLine(started.error) }
+        return { ok: false, busy: started.code !== 'no_matching_source', error: lastLine(started.error) }
       }
       const outcome = await started.done
       if (!outcome?.ok) {
@@ -239,6 +236,16 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
         const number = Number(stats?.[key])
         if (Number.isFinite(number)) out[key] = number
       }
+      if (Number.isFinite(Number(stats?.sources))) out.sources = Number(stats.sources)
+      if (Number.isFinite(Number(stats?.ok))) out.ok_sources = Number(stats.ok)
+      if (Array.isArray(stats?.failed) && stats.failed.length) {
+        out.failed = stats.failed.map((item) => ({
+          name: String(item?.name || ''),
+          label: String(item?.label || ''),
+          error: lastLine(item?.error || '索引失败'),
+        }))
+      }
+      if (stats?.mode) out.mode = String(stats.mode)
       return out
     },
   })
@@ -457,7 +464,12 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
       },
       render: (args, value) => {
         if (value?.ok === false) return textBlocks(`统一检索没成功：${value.error || '未知错误'}\n（可以稍后再试，或用 vmemory_search / vmemory_archive_search 分别查。）`)
-        const total = (value.docs?.length || 0) + (value.cards?.length || 0) + (value.archive?.length || 0)
+        const total =
+          (value.docs?.length || 0) +
+          (value.fileCards?.length || 0) +
+          (value.catalogCards?.length || 0) +
+          (value.cards?.length || 0) +
+          (value.archive?.length || 0)
         if (!total) {
           return textBlocks(
             `没有找到和「${value.query}」相关的东西（文档 / 会话卡片 / 归档全文都没命中）。\n` +
@@ -487,6 +499,129 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
     },
   })
 
-  log('tools registered: vmemory_search, vmemory_index, vmemory_status, vmemory_outline, vmemory_archive_search, vmemory_recall')
-  return 6
+  tools.register({
+    name: 'vmemory_expand',
+    description:
+      'Expand a memory source, three levels: (1) default — read the ORIGINAL text of one file inside a configured source ' +
+      '(memory/*.md, project docs, archived session files) as line-numbered text straight from local disk: no embedding service, ' +
+      'no re-index, a few milliseconds. Use it for a [文件卡] / [目录卡·冷项目] hit or right before quoting. (2) scope="files" — ' +
+      're-index only the given files/directories (same source, ≤50 paths) instead of the whole source. (3) scope="source" — ' +
+      'promote a catalog/card source to full text: writes intent mode=full, starts a single-source index job, and records the ' +
+      'expand trace; oversized sources are refused with code=volume_gate (no bypass in v1). Reads accept an absolute path, a ' +
+      '`label/relative/path` (as shown in hits), or a path relative to a source root; only .md/.mdx/.txt/.rst files up to 5 MB, ' +
+      'and anything outside every configured root is refused (not_configured_root).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Level 1 / 2: file to read (absolute path, `label/relative/path`, or path relative to a source root); with scope="files" a single file or directory to rebuild.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Level 2 scope="files": files or directories to rebuild (same source, max 50; duplicates collapsed).',
+        },
+        lines: {
+          type: 'string',
+          description: 'Line range "A-B" (1-based, inclusive, at most 800 lines per call). Omit to read from line 1, up to 400 lines.',
+        },
+        max_bytes: {
+          type: 'integer',
+          description: 'Byte budget for the returned text (default 40000, hard cap 200000). Read in several calls to go past it.',
+        },
+        scope: {
+          type: 'string',
+          enum: ['read', 'files', 'source'],
+          description: 'read (default) = original text by path; files = re-index only the given paths; source = promote a whole source to full text and start indexing.',
+        },
+        name: {
+          type: 'string',
+          description: 'Level 3 scope="source": source name or label (see vmemory_status / hits).',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          ok: { type: 'boolean' },
+          level: { type: 'number' },
+          mode: { type: 'string' },
+          kind: { type: 'string' },
+          path: { type: 'string' },
+          abs: { type: 'string' },
+          root: { type: 'string' },
+          src: { type: 'string' },
+          name: { type: 'string' },
+          linesTotal: { type: 'number' },
+          startLine: { type: 'number' },
+          endLine: { type: 'number' },
+          returnedLines: { type: 'number' },
+          bytes: { type: 'number' },
+          size: { type: 'number' },
+          truncated: { type: 'boolean' },
+          next: { type: 'object', additionalProperties: true },
+          text: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+          fileCount: { type: 'number' },
+          dirCount: { type: 'number' },
+          jobId: { type: 'string' },
+          jobLabel: { type: 'string' },
+          jobStatus: { type: 'string' },
+          prevMode: { type: 'string' },
+          newMode: { type: 'string' },
+          changed: { type: 'boolean' },
+          est: { type: 'object', additionalProperties: true },
+          chunks: { type: 'number' },
+          hotMax: { type: 'number' },
+          warning: { type: 'string' },
+          rebuildHint: { type: 'string' },
+          backupPath: { type: 'string' },
+          code: { type: 'string' },
+          error: { type: 'string' },
+          message: { type: 'string' },
+        },
+      },
+      render: (args, value) => textBlocks(renderExpandedIndex(value)),
+    },
+    execute: async (args = {}) => {
+      const scope = String(args.scope || '').trim().toLowerCase() || (args.path || args.paths ? 'read' : '')
+      if (!scope) {
+        return {
+          ok: false,
+          code: 'bad_request',
+          error: 'bad_request',
+          message: '需要 path（读原文 / 按文件重建）或 scope="source" + name（整源升档）',
+        }
+      }
+      try {
+        const { config, path: configPath } = await readConfig()
+        if (scope === 'files') {
+          return await expandFiles(config, { paths: args.paths ?? args.path })
+        }
+        if (scope === 'source' || (!args.path && !args.paths && (args.name || args.source))) {
+          return await expandSource(config, { name: args.name ?? args.source }, { configPath })
+        }
+        const value = readSourceFile(config, { path: args.path, lines: args.lines, max_bytes: args.max_bytes })
+        return value.ok ? { ...value, level: 1 } : value
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`vmemory_expand 失败：${message}`)
+        return {
+          ok: false,
+          code: 'error',
+          error: 'error',
+          path: String(args.path || ''),
+          message: lastLine(message),
+        }
+      }
+    },
+  })
+
+  log(
+    'tools registered: vmemory_search, vmemory_index, vmemory_status, vmemory_outline, vmemory_archive_search, vmemory_recall, vmemory_expand',
+  )
+  return 7
 }

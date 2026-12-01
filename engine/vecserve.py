@@ -1,15 +1,29 @@
 # -*- coding: utf-8 -*-
 """本地向量服务（只监听 127.0.0.1）
 
-  GET  /health          -> {ok, embed, rerank, model, dim, rss_mb}
-  POST /embed           -> {texts:[...], kind:"query"|"document"} => {vectors, dim, ms}
-  POST /rerank          -> {query, docs:[...]} => {scores, ms}
-  GET  /stats           -> 运行统计
-  POST /shutdown        -> 退出
+鉴权（SEC-03）：除 GET /health 外，所有端点都要带 header `X-Vector-Token`，值与
+`<data_dir>/service.token` 一致（环境变量 VECTOR_MEMORY_TOKEN 优先，只读不写盘）；
+不匹配 → 401 {"error":"unauthorized"} 并断开连接。配置 service.auth=false 关闭校验。
+兼容：老服务 + 新客户端正常；**新服务 + 老客户端会 401，必须同时升级**。
+  POST /shutdown 会先等队列/in-flight 清空（service.shutdown_grace_sec，默认 30s）再关。
+
+  GET  /health          -> {ok, embed, rerank, model, dim, rss_mb, worker_alive, queue_len,
+                            service_pid, started_at}
+  POST /embed           -> {texts:[...], kind:"query"|"document"} => {vectors, dim, ms, queue_ms, infer_ms}
+  POST /rerank          -> {query, docs:[...]} => {scores, ms, queue_ms, infer_ms}
+  GET  /stats           -> 运行统计 {calls, last_ms, rss_mb, dim, embed_ready, rerank_ready,
+                            unload_count, last_unload_at, service_pid, started_at}
+  POST /shutdown        -> 优雅退出：先等队列/in-flight，再关（/stats /embed /shutdown 都需 token）
+
+ms 语义（R2）：ms 是这次 HTTP 请求的总耗时（含排队），与旧版逐字兼容；queue_ms 是在常驻
+推理队列里排队等的时间，infer_ms 是真正推理的时间，ms ≈ queue_ms + infer_ms（差值只有
+JSON/取结果的开销）。**判断超时请用 infer_ms**：并发时 ms 会被排队拉长好几倍，按 ms 判
+超时会把「只是排队」误判成「模型卡死」。
 
 由 vindex.ensure_service() 按需拉起（detached），也可以手动：python vecserve.py
 """
-import os, sys, json, time, argparse, threading, ctypes
+import os, sys, json, time, argparse, threading, queue, ctypes, hmac, secrets, io
+from datetime import datetime
 
 import numpy as np
 
@@ -23,27 +37,260 @@ _state = {
     "embed_err_at": 0, "rerank_err_at": 0,
     "model_name": None, "dim": None,
     "t0": time.time(), "calls": 0, "last_ms": 0, "last_req_at": 0.0,
+    # SVC：单请求并发计数（内存兜底、优雅关闭都要判断「有没有正在进行的工作」）
+    "active": 0, "mem_reclaims": 0, "last_mem_event": None,
+    # M1-watchpid：看门狗自己的存活判定（见 watch_decision）。全部空闲才可能退出：
+    #  - last_busy_at：最近一次「有请求在执行」的时间（空闲超时的起算点，不是 last_req_at，
+    #    否则一个长索引请求会把起算点压到请求开始那一刻，请求一结束就立刻被判空闲）；
+    #  - boundary_seen：上一次检查之后是否看到过「从忙/有租约变成空闲」的边界，
+    #    空闲超时只在这个边界上判一次，_drain() 里看到的瞬时活动不会把退出无限推迟。
+    "last_busy_at": 0.0, "boundary_seen": False,
+    "trims": 0, "last_trim_at": 0.0,
+    "embed_splits": 0, "embed_truncated": 0,
 }
 
 
-def rss_mb():
-    try:
-        from ctypes import wintypes
+# ---- 常驻单推理 worker ----------------------------------------------------
+# 为什么：PyTorch/OpenMP 的 intra-op 线程池是「按进入并行区的主线程」各建一份的。
+# 以前每个 HTTP 请求在自己的 handler 线程里直接调 m.encode()，于是每请求新长一套
+# 线（实测 +15 线程 / +10MB，永不回收；跑 1212 次后 1.8 万线程 / 11.9GB，吞吐腰斩）。
+# 现在 embed/rerank（含模型懒加载、空闲卸载）全部只在这一个常驻线程上执行，线程池
+# 因此只存在一份；HTTP handler 只负责入队 + 等结果（带超时，不会永久阻塞）。
+#
+# 自愈（R1）：worker 线程万一意外死亡（线程内未捕获的 BaseException、C 层崩坏等），
+# 以前 _worker["started"] 仍是 True，后续请求会一直等到超时、而插件判健康、永不重启。
+# 现在 _ensure_worker() 每次都看 is_alive()，线程没了就打印一行 warning 当场重生；
+# _wait() 等待期间也巡检存活，发现线程没了立刻把该请求判死并返回明确的 500
+# （InferWorkerDead），绝不静默挂到 timeout。
+_worker_lock = threading.Lock()
+_worker = {"thread": None, "started": False, "respawns": 0}
+_work_q = queue.Queue()
+_WAIT_POLL = 0.2  # 秒：_wait 巡检存活/超时的间隔
 
-        class PMC(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-        ps = ctypes.WinDLL("psapi"); k = ctypes.WinDLL("kernel32")
-        ps.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
-        c = PMC(); c.cb = ctypes.sizeof(c)
+
+def _shutdown_grace(cfg):
+    """service.shutdown_grace_sec，缺省 30s（与 watch_loop 同一口径）。"""
+    try:
+        return max(0.0, float(((cfg or {}).get("service") or {}).get("shutdown_grace_sec") or 30))
+    except (TypeError, ValueError):
+        return 30.0
+
+
+def _graceful_exit(cfg, server_holder, grace):
+    """POST /shutdown 的收尾线程：先 _drain，再 srv.shutdown()，最后 os._exit 兜底。
+
+      - grace 内清空：等 serve_forever 正常返回（main 的 finally 里 os._exit）；
+      - grace 超时（仍有 in-flight）：打印后 os._exit，绝不把进程挂住。
+    """
+    try:
+        print("[vecserve] /shutdown：先等队列/in-flight 结束（最多 %.0fs）再关闭" % grace, flush=True)
+        drained = _drain(grace)
+        print("[vecserve] %s，服务关闭（优雅关闭 → os._exit 兜底）"
+              % ("队列/in-flight 已清空" if drained else
+                 "等待超时（仍有 in-flight 请求），强制关闭"), flush=True)
+        srv = (server_holder or [None])[0]
+        if drained and srv is not None:
+            try:
+                srv.shutdown()   # serve_forever 返回 → main 的 finally 收尾
+                return
+            except Exception:
+                pass
+        os._exit(0)
+    except Exception as e:
+        print("[vecserve] /shutdown 收尾异常 %s: %s" % (type(e).__name__, e), flush=True)
+        os._exit(0)
+
+
+class InferWorkerDead(RuntimeError):
+    """常驻推理线程意外死亡（已自动重启）。刻意与排队超时 TimeoutError 区分开。"""
+
+
+class _Job(object):
+    __slots__ = ("fn", "args", "kwargs", "done", "result", "error", "cancelled",
+                 "t_submit", "t_start", "t_end")
+
+    def __init__(self, fn, args, kwargs):
+        self.fn = fn
+        self.args = args
+        self.kwargs = kwargs
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+        self.cancelled = False
+        self.t_submit = 0.0  # perf_counter：入队时刻
+        self.t_start = 0.0   # perf_counter：worker 取到任务的时刻
+        self.t_end = 0.0     # perf_counter：推理结束时刻
+
+
+def _worker_loop():
+    while True:
+        job = _work_q.get()
+        if job is None:  # 退出信号
+            return
+        if job.cancelled:  # handler 已超时/判死放弃，别再白跑一遍
+            continue
+        job.t_start = time.perf_counter()
+        try:
+            job.result = job.fn(*job.args, **job.kwargs)
+        except BaseException as e:  # 原样抛回等待方
+            job.error = e
+        finally:
+            job.t_end = time.perf_counter()
+            job.done.set()
+
+
+def _worker_alive():
+    t = _worker["thread"]
+    return bool(t is not None and t.is_alive())
+
+
+def _queue_len():
+    try:
+        return int(_work_q.qsize())
+    except Exception:
+        return -1
+
+
+def _ensure_worker():
+    """幂等：整个进程只创建一个推理线程；线程死了就自愈重生（R1）。"""
+    if _worker_alive():
+        return _worker["thread"]
+    with _worker_lock:
+        if _worker_alive():
+            return _worker["thread"]
+        if _worker["started"]:
+            _worker["respawns"] += 1
+            print("[vecserve] 警告：推理线程已死亡，自动重启（第 %d 次）" % _worker["respawns"], flush=True)
+        t = threading.Thread(target=_worker_loop, name="vec-infer", daemon=True)
+        t.start()
+        _worker["thread"] = t
+        _worker["started"] = True
+    return _worker["thread"]
+
+
+def _submit(fn, *args, **kwargs):
+    """往 worker 队列里放一条任务（不等待）。"""
+    _ensure_worker()
+    job = _Job(fn, args, kwargs)
+    job.t_submit = time.perf_counter()
+    _work_q.put(job)
+    return job
+
+
+def _wait(job, timeout):
+    """等结果。超时抛 TimeoutError、worker 死亡抛 InferWorkerDead → handler 返回 500 而不是永久挂住。"""
+    deadline = time.time() + timeout
+    while True:
+        remain = deadline - time.time()
+        if remain <= 0:
+            job.cancelled = True
+            raise TimeoutError("推理排队超时（%.0fs，队列积压 %d）" % (timeout, _work_q.qsize()))
+        if job.done.wait(min(_WAIT_POLL, remain)):
+            break
+        if not _worker_alive():
+            job.cancelled = True
+            _ensure_worker()  # 自愈：让后续请求立刻有线程可用
+            raise InferWorkerDead(
+                "推理 worker 线程已意外退出（已自动重启，respawns=%d），本请求未完成，请重试"
+                % _worker["respawns"])
+    if job.error is not None:
+        raise job.error
+    return job.result
+
+
+def _run_in_worker(fn, *args, timeout=300.0, **kwargs):
+    return _wait(_submit(fn, *args, **kwargs), timeout)
+
+
+def _job_times_ms(job):
+    """(queue_ms, infer_ms)：队列等待时间 / 真正推理时间（R2 拆分 ms）。"""
+    t0 = job.t_submit
+    t1 = job.t_start or t0
+    t2 = job.t_end or t1
+    return max(0, int(round((t1 - t0) * 1000))), max(0, int(round((t2 - t1) * 1000)))
+
+
+def _timed_in_worker(fn, *args, timeout=300.0, **kwargs):
+    """同 _run_in_worker，但额外返回 (queue_ms, infer_ms)。"""
+    job = _submit(fn, *args, **kwargs)
+    res = _wait(job, timeout)
+    q_ms, i_ms = _job_times_ms(job)
+    return res, q_ms, i_ms
+
+
+def _req_timeout(cfg):
+    """单次推理等待上限；默认 300s，与 handler 的 timeout=300 对齐。"""
+    try:
+        return float((cfg.get("service") or {}).get("request_timeout_sec") or 300)
+    except Exception:
+        return 300.0
+
+
+class _PMC(ctypes.Structure):
+    _fields_ = [("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+
+def _mem_snapshot():
+    """(working_set_mb, peak_working_set_mb, commit_mb) —— 取不到时对应项为 None。
+
+    SVC-⑤：RSS 只是工作集。Windows 上工作集既会被 trim 掉（数字变好看但内存没还），
+    也会被大 batch 的高水位顶上去；真正决定「会不会把机器撑爆」的是提交内存
+    （PagefileUsage ≈ PrivateUsage）。所以护栏按工作集触发、看提交内存决定要不要卸模型。
+    """
+    try:
+        ps = ctypes.WinDLL("psapi")
+        k = ctypes.WinDLL("kernel32")
+        ps.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_uint32]
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        c = _PMC()
+        c.cb = ctypes.sizeof(c)
         if ps.GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
-            return round(c.WorkingSetSize / 1048576.0, 1)
+            mb = 1048576.0
+            return (round(c.WorkingSetSize / mb, 1), round(c.PeakWorkingSetSize / mb, 1),
+                    round(c.PagefileUsage / mb, 1))
     except Exception:
         pass
-    return None
+    return None, None, None
+
+
+def rss_mb():
+    return _mem_snapshot()[0]
+
+
+def _trim_working_set():
+    """把工作集还给系统（页面变冷，下次用到再按需换页回来）。不改提交内存。"""
+    try:
+        import msvcrt
+        msvcrt.heapmin()
+    except Exception:
+        pass
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32")
+        psapi = ctypes.WinDLL("psapi")
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        h_proc = k32.GetCurrentProcess()
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet(h_proc)
+        k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+        k32.SetProcessWorkingSetSize(h_proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+    _state["trims"] = int(_state.get("trims") or 0) + 1
+    _state["last_trim_at"] = time.time()
+
+
+def started_at_iso():
+    """本进程启动时刻（ISO8601 本地时间，带时区偏移），/health 与 /stats 共用。
+
+    S-P1：多实例并存事故里，「谁在回答」必须一眼可判。这里刻意从 _state["t0"] 算，
+    与 uptime_s 同一个基准点（不再取一次 time.time()，避免两个字段互相矛盾）。
+    """
+    return datetime.fromtimestamp(_state["t0"]).astimezone().isoformat(timespec="seconds")
 
 
 def _load_embed(cfg):
@@ -129,7 +376,93 @@ R_PRE = ('<|im_start|>system\nJudge whether the Document meets the requirements 
 R_SUF = "<|im_end|>\n<|im_start|>assistant\n"
 
 
-def do_embed(cfg, texts, kind):
+DEFAULT_TOKEN_BUDGET = 8192      # 单批 padded token 上限（= 批内条数 × 批内最长 token）
+DEFAULT_MAX_TEXT_TOKENS = 8192   # 单条文本 token 上限（超出截断并留日志）
+
+
+def plan_embed_batches(token_lens, budget=None):
+    """按 padded-token 预算把文本下标分批；每批满足「条数 × 批内最长 token」≤ budget。
+
+    返回 [[idx, ...], ...]，组内按长度升序（长文聚在一起，padding 最省）。
+
+    SVC-①：以前一次请求固定切 embed.batch(=32) 条。SentenceTransformer 会把一批里
+    所有文本 padding 到批内最长的长度，于是「1 条 3800 token + 31 条 120 token」
+    = 32×3800 = 12.16 万 padded token：实测峰值工作集 14.2GB / 提交 16.7GB / 296.7s，
+    直接越过客户端 300s 超时（生产三次失败就是这个）。按预算分组后长文单独成批，
+    同一请求变成 31×120 + 1×3800 ≈ 1.2GB / 7s。
+    """
+    budget = int(budget or DEFAULT_TOKEN_BUDGET)
+    if budget <= 0:
+        budget = DEFAULT_TOKEN_BUDGET
+    order = sorted(range(len(token_lens)), key=lambda i: token_lens[i])
+    groups, cur, cur_max = [], [], 0
+    for i in order:
+        L = max(1, int(token_lens[i]))
+        nxt_max = max(cur_max, L)
+        if cur and (len(cur) + 1) * nxt_max > budget:
+            groups.append(cur)
+            cur, cur_max = [i], L
+        else:
+            cur.append(i)
+            cur_max = nxt_max
+    if cur:
+        groups.append(cur)
+    return [g for g in groups if g]
+
+
+def _token_lens(m, texts):
+    """用模型自带 tokenizer 数 token（只分词、不跑前向；32 条文本开销 <50ms）。
+
+    坑：SentenceTransformer.tokenize(list) 返回的是 BatchEncoding，对它迭代拿到的是
+    字段名（"input_ids"/"token_type_ids"/"attention_mask"），不是每条文本的 id —— 
+    旧写法会得到长度 3、内容为字符串的伪 lens，进而让分批下标越界（实测 500）。
+    这里直接走 tokenizer(padding=False)，逐条取长度；任何异常都对半估。
+    """
+    n = len(texts)
+    try:
+        tok = getattr(m, "tokenizer", None)
+        if tok is not None:
+            enc = tok(list(texts), add_special_tokens=True, truncation=False,
+                      padding=False, return_attention_mask=False,
+                      return_token_type_ids=False)
+            ids = enc["input_ids"]
+            if ids and not isinstance(ids[0], (list, tuple)):
+                ids = [ids]
+            lens = [max(1, len(r)) for r in ids]
+            if len(lens) == n:
+                return lens
+    except Exception:
+        pass
+    # 兜底：中文约 1 字/token、英文约 4 字符/token，宁可估大不估小
+    return [max(1, int(len(t) * 0.7) + 8) for t in texts]
+
+
+def _cap_texts(m, texts, cap):
+    """单条文本超 cap token 时截断（留日志），返回 (新文本列表, 被截断条数)。"""
+    if cap <= 0 or not texts:
+        return texts, 0
+    lens = _token_lens(m, texts)
+    over = [i for i, L in enumerate(lens) if L > cap]
+    if not over:
+        return texts, 0
+    out = list(texts)
+    tok = getattr(m, "tokenizer", None)
+    if tok is not None:
+        for i in over:
+            try:
+                ids = tok(out[i], truncation=True, max_length=cap)["input_ids"]
+                out[i] = tok.decode(ids, skip_special_tokens=True)
+            except Exception:
+                pass
+    return out, len(over)
+
+
+def _embed_inline(cfg, texts, kind):
+    """真正干活的函数：只在常驻 worker 线程里被调用（torch 线程池因此只长一份）。
+
+    SVC-①/⑤：按 token 预算分批（不再死切条数），单条超长先截断；两件事都留日志。
+    每条文本都会算到，向量与调用方下标一一对应（只是内部改变了合批方式）。
+    """
     import torch
     m = get_embed(cfg)
     if m is None:
@@ -138,26 +471,59 @@ def do_embed(cfg, texts, kind):
     if kind == "query" and not has_prompt:
         instr = cfg["embed"].get("query_instruction", "")
         texts = [instr + t for t in texts]
-    bs = int(cfg["embed"].get("batch", 4))
-    # 按长度排序分批，避免长文被短文拖累（padding 浪费）
-    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    emb_cfg = cfg.get("embed") or {}
+    budget = int(emb_cfg.get("token_budget") or DEFAULT_TOKEN_BUDGET)
+    cap = int(emb_cfg.get("max_text_tokens") or DEFAULT_MAX_TEXT_TOKENS)
+    if not texts:
+        dim = int(_state.get("dim") or emb_cfg.get("dim") or 0)
+        return np.zeros((0, dim), dtype=np.float32)
+    texts, cut = _cap_texts(m, texts, cap)
+    if cut:
+        _state["embed_truncated"] = int(_state.get("embed_truncated") or 0) + cut
+        print("[vecserve] 警告：%d 条文本超过单条上限 %d token，已截断后再嵌入"
+              % (cut, cap), flush=True)
+    lens = _token_lens(m, texts)
+    if len(lens) != len(texts):        # 防御：lens 与文本数不一致时退回“逐条均分”
+        lens = [max(1, int(len(t) * 0.7) + 8) for t in texts]
+    groups = plan_embed_batches(lens, budget)
+    bs = int(emb_cfg.get("batch", 4))
+    if len(groups) > 1 or cut:
+        _state["embed_splits"] = int(_state.get("embed_splits") or 0) + 1
+        print("[vecserve] 请求拆批：%d 条 / 预算 %d token → %d 批（最长单条 %d token）"
+              % (len(texts), budget, len(groups), max(lens) if lens else 0), flush=True)
     out = [None] * len(texts)
     with _lock:
         with torch.inference_mode():
-            for j in range(0, len(order), bs):
-                idxs = order[j:j + bs]
+            for idxs in groups:
                 part = [texts[i] for i in idxs]
-                v = m.encode(part, batch_size=bs, normalize_embeddings=True, convert_to_numpy=True,
+                v = m.encode(part, batch_size=min(max(1, bs), max(1, len(part))),
+                             normalize_embeddings=True, convert_to_numpy=True,
                              show_progress_bar=False,
                              prompt_name="query" if (kind == "query" and has_prompt) else None)
                 v = np.asarray(v, dtype=np.float32)
                 for r, i in enumerate(idxs):
                     out[i] = v[r]
     _state["last_embed_at"] = time.time()
+    if any(x is None for x in out):
+        miss = sum(1 for x in out if x is None)
+        raise RuntimeError("嵌入结果缺失：%d/%d 条未回填" % (miss, len(out)))
     return np.vstack(out)
 
 
-def do_rerank(cfg, query, docs, batch=4, max_len=1024):
+def do_embed(cfg, texts, kind):
+    """handler 侧入口：只入队 + 等结果，推理在常驻 worker 线程完成（协议不变）。
+
+    返回 (vectors, queue_ms, infer_ms)。
+    """
+    _state["active"] = int(_state.get("active") or 0) + 1
+    try:
+        return _timed_in_worker(_embed_inline, cfg, texts, kind, timeout=_req_timeout(cfg))
+    finally:
+        _state["active"] = max(0, int(_state.get("active") or 0) - 1)
+
+
+def _rerank_inline(cfg, query, docs, batch=4, max_len=1024):
+    """真正干活的函数：只在常驻 worker 线程里被调用。"""
     import torch
     r = get_rerank(cfg)
     if r is None:
@@ -177,6 +543,15 @@ def do_rerank(cfg, query, docs, batch=4, max_len=1024):
     _state["last_rerank_at"] = time.time()
     return out
 
+
+def do_rerank(cfg, query, docs, batch=4, max_len=1024):
+    """handler 侧入口：只入队 + 等结果（协议不变）。返回 (scores, queue_ms, infer_ms)。"""
+    _state["active"] = int(_state.get("active") or 0) + 1
+    try:
+        return _timed_in_worker(_rerank_inline, cfg, query, docs, batch, max_len,
+                                timeout=_req_timeout(cfg))
+    finally:
+        _state["active"] = max(0, int(_state.get("active") or 0) - 1)
 
 
 def _free_model(name):
@@ -224,6 +599,44 @@ def _free_model(name):
     return True
 
 
+def _mem_guard(cfg):
+    """SVC-⑤：RSS 超阈值兜底回收（一定留日志）。
+
+    触发：工作集 > service.recycle_rss_mb（默认 4000MB）且当前没有 in-flight 请求
+    （有请求在跑时清工作集会把正在用的页换出去，只会更慢）。
+    动作：先清工作集（页面换出，不改提交内存）；若提交内存仍 > 2× 阈值、且空闲超过
+    service.recycle_idle_min 分钟，再顺手把 embed 模型卸掉（下次请求懒加载回来）。
+    """
+    svc = cfg.get("service") or {}
+    limit = float(svc.get("recycle_rss_mb") or 4000)
+    if limit <= 0:
+        return None
+    ws, peak, commit = _mem_snapshot()
+    if ws is None or ws <= limit:
+        return None
+    if int(_state.get("active") or 0) > 0:
+        return None
+    _run_in_worker(_trim_working_set, timeout=60)
+    ws2, _peak2, commit2 = _mem_snapshot()
+    idle_min = float(svc.get("recycle_idle_min") or 0)
+    last = float(_state.get("last_req_at") or _state.get("t0") or time.time())
+    dropped = ""
+    if ((commit2 or 0) > limit * 2 and idle_min > 0
+            and (time.time() - last) >= idle_min * 60 and _state.get("embed") is not None):
+        _run_in_worker(_free_model, "embed", timeout=120)
+        _state["dim"] = None
+        dropped = "，并卸载 embed 模型（空闲 %.0f 分钟）" % ((time.time() - last) / 60.0)
+    _state["mem_reclaims"] = int(_state.get("mem_reclaims") or 0) + 1
+    ev = {"at": time.time(), "limit_mb": limit, "ws_mb": ws, "peak_ws_mb": peak,
+          "commit_mb": commit, "ws_after_mb": ws2, "commit_after_mb": commit2,
+          "dropped_embed": bool(dropped)}
+    _state["last_mem_event"] = ev
+    print("[vecserve] 内存兜底回收：RSS %.0fMB > 阈值 %.0fMB（commit %.0fMB，峰值 %.0fMB）"
+          " → 已清工作集，RSS 降到 %.0fMB%s"
+          % (ws, limit, commit or 0, peak or 0, ws2 or 0, dropped), flush=True)
+    return ev
+
+
 def reclaim_loop(cfg):
     """Unload the optional reranker after idle time to keep RSS low."""
     svc = cfg.get("service") or {}
@@ -236,19 +649,297 @@ def reclaim_loop(cfg):
             if rerank_idle > 0 and _state.get("rerank") is not None:
                 last = _state.get("last_rerank_at") or _state.get("t0") or now
                 if now - last >= rerank_idle:
-                    _free_model("rerank")
+                    # 卸载也交给常驻 worker：既不从别的线程动 torch/堆，也不会撞上正在跑的推理
+                    _run_in_worker(_free_model, "rerank", timeout=120)
             if embed_idle > 0 and _state.get("embed") is not None:
                 last = _state.get("last_embed_at") or _state.get("t0") or now
                 if now - last >= embed_idle:
-                    _free_model("embed")
+                    _run_in_worker(_free_model, "embed", timeout=120)
                     _state["dim"] = None
+            # SVC-⑤：RSS 护栏（放在 idle 卸载之后：先省模型，再兜底清工作集）
+            _mem_guard(cfg)
         except Exception as e:
             print("[vecserve] reclaim error %s: %s" % (type(e).__name__, e), flush=True)
 
 
-# ---- 宿主存活看门狗（DSH 退出 → 服务自动关闭，避免空转占内存）----
-_watch = {"pid": 0}
+# ---- 宿主存活看门狗 + 空闲退出（M1-watchpid：服务的生死不再只绑一个宿主）----
+# 历史坑（SVC-② 修过一半）：老实现「watch pid 一生效就 3s 一查，死了立刻 os._exit(0)」——
+# 没看队列/in-flight、任何本机程序都能 POST /watch、没有租约概念。
+# 但 SVC-② 之后仍有结构性问题（M1 实测复现，hu 补索引失败/41 分钟慢跑的事故根因之一）：
+#   A) 插件 runCli 给每个 CLI 子进程都用 `VECTOR_MEMORY_WATCH_PID=<宿主 pid>` 覆盖 env，
+#      索引进程里 _restore_watch_after_index() 收尾时会把「跟随宿主」还回服务；
+#      索引模式又从不续租约 —— 于是「一次分钟级的索引」= 「一段内服务随时可被宿主退出带走」，
+#      正好落在最不该被打断的时间窗里。
+#   B) 没有任何「没有宿主可跟」时的退出路径：--no-watch / 未绑定 = 永久驻留。
+#
+# 现在的契约（三条一起构成闭环，缺一条都会出问题）：
+#   1) 跟随只认「确切进程」：认领时可带 start_time（/health 的 host_pid_start 原样回传），
+#      pid 被系统复用给别的进程时不会被误判成「宿主还活着」，也不会被误判成「宿主死了」。
+#   2) 有活干就不退：watch_loop 每 3s 看一次 watch_decision —— 队列空、没有 in-flight 请求、
+#      没有有效租约（/lease，索引进程心跳），三者同时满足才允许离开。
+#   3) 一定有退出路径（service.idle_exit_min，默认 45 分钟，0=关）：
+#      绑着宿主：只有「宿主已死 且 空闲超时」才退（有人用就继续干活，服务短期留着不占额外成本）；
+#      没绑宿主（--no-watch / 启动时没给 pid / /watch 解绑）：空闲超时即退。
+#      空闲时钟从「最后一次有活干」起算（_state["last_busy_at"]），所以一个跑了 40 分钟的
+#      索引结束之后，服务还会留满一个 idle_exit_min 才走，不会在收尾那一秒被顺手关掉。
+# 真要退出时先等队列空 + in-flight 结束（service.shutdown_grace_sec，默认 30s），
+# 再走 server.shutdown() 的正常路径；os._exit 只在没有 server 引用时兜底。
+WATCH_POLL_SEC = 3.0
+DEFAULT_IDLE_EXIT_MIN = 45.0
+WATCH_EXIT_POLLS = 2   # 是否「马上退」连判 2 次才动手（约 6s），免得一次抖动误杀
+WATCH_EXIT_DEADLINE_SEC = 90.0  # 只绑宿主 + 有租约/忙时的最长宽限（宿主已死的兜底沙漏）
+# watch_pid：服务认领的宿主进程（0=未绑定）
+# watch_start_time：认领时的宿主进程启动时间（/proc 式秒，Windows 取 create_time）。
+#   缺省 0 = 无法核实（旧调用方/启动时只给了 pid），按「启动时间更晚才算同一个」的兜底规则处理。
+# disabled：本进程从不跟随宿主生命周期（--no-watch；索引进程在索引期间拉起服务走这条）
+_watch = {"pid": 0, "start_time": 0.0, "disabled": False, "claimed_at": 0.0}
 _watch_thread_started = False
+_watch_should_exit_streak = 0
+_lease_lock = threading.Lock()
+_leases = {}
+
+
+def _lease_add(sec):
+    sec = max(1.0, float(sec or 0))
+    token = "L%x%x" % (int(time.time() * 1000) & 0xFFFFFFFFFFFF, threading.get_ident() & 0xFF)
+    with _lease_lock:
+        _leases[token] = time.time() + sec
+    return token
+
+
+def _lease_drop(token):
+    with _lease_lock:
+        return bool(_leases.pop(str(token or ""), None))
+
+
+def _lease_alive(now=None):
+    """清掉过期租约，返回仍有效的租约数（索引进程崩了，租约到期后服务才可退出）。"""
+    now = time.time() if now is None else now
+    with _lease_lock:
+        for k in [k for k, exp in _leases.items() if exp <= now]:
+            _leases.pop(k, None)
+        return len(_leases)
+
+
+def _proc_start_time(pid):
+    """进程启动时间（秒、浮点，便于比较先后）；拿不到返回 0.0。"""
+    pid = int(pid or 0)
+    if pid <= 0:
+        return 0.0
+    try:
+        if os.name == "nt":
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            # QUERY_LIMITED_INFORMATION：足够读创建时间，且对同会话普通进程可用
+            h = k32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return 0.0
+            try:
+                c = ctypes.c_ulonglong(0)
+                e = ctypes.c_ulonglong(0)
+                k = ctypes.c_ulonglong(0)
+                u = ctypes.c_ulonglong(0)
+                if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                           ctypes.byref(k), ctypes.byref(u)):
+                    return 0.0
+                # FILETIME(1601 起 100ns) → Unix 秒
+                return float(c.value) / 1e7 - 11644473600.0
+            finally:
+                k32.CloseHandle(h)
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        # comm 字段里可能有空格/括号：从最后一个 ')' 之后切
+        fields = raw[raw.rindex(")") + 2:].split()
+        starttime_ticks = float(fields[19])          # 启动后第 22 个字段（state 是第 3 个）
+        btime = 0
+        with open("/proc/stat", "rb") as f:
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                if line.startswith("btime "):
+                    btime = int(line.split()[1])
+                    break
+        return btime + starttime_ticks / float(os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return 0.0
+
+
+def _same_process(pid, start_time):
+    """watch 指向的「那个进程」是否仍然活着（防 pid 复用）。
+
+    规则只在「能核实时」做比对；核实不了（拿不到启动时间）就退回纯存活判定，
+    宁可多留一会儿，也不因为一次读不到时间就把正在用的服务关掉：
+      - start_time > 0：当前启动时间与之相差 < 2s 才算同一个进程；
+      - start_time == 0（认领时没给）：只有「当前进程比认领时刻更晚启动」才认定换人；
+      - 认领时间未知（启动参数给的 pid）：纯存活判定。
+    """
+    if not _proc_alive(pid):
+        return False
+    start_time = float(start_time or 0)
+    cur = _proc_start_time(pid)
+    if cur <= 0:
+        return True
+    if start_time > 0:
+        return abs(cur - start_time) < 2.0
+    claimed_at = float(_watch.get("claimed_at") or 0)
+    if claimed_at <= 0:
+        return True
+    return cur < claimed_at + 2.0
+
+
+def _idle_exit_min(cfg):
+    """空闲退出分钟数（service.idle_exit_min，缺省 45，0/负数 = 关掉空闲退出）。"""
+    raw = (cfg or {}).get("service") or {}
+    v = raw.get("idle_exit_min", None)
+    if v is None:
+        return DEFAULT_IDLE_EXIT_MIN
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return DEFAULT_IDLE_EXIT_MIN
+    return v if v > 0 else 0.0
+
+
+def _idle_sec(cfg, now=None):
+    now = time.time() if now is None else now
+    last = float(_state.get("last_busy_at") or 0) or float(_state.get("t0") or now)
+    return max(0.0, now - last)
+
+
+def watch_decision(cfg=None, now=None):
+    """纯决策函数（便于单测）：(是否应退出, 原因)。
+
+    只有「队列空 + 没有 in-flight + 没有租约」时才可能判退出；返回 True 之后
+    watch_loop 还会先 _drain() 再动手，这里只是「该不该开始收尾」。
+    """
+    cfg = cfg or (_state.get("cfg") or {})
+    now = time.time() if now is None else now
+    busy = _queue_len() > 0 or int(_state.get("active") or 0) > 0
+    leases = _lease_alive(now)
+    if busy or leases:
+        # 边界：从「忙/有租约」回到「空闲」的那一刻，把它记成空闲起点（长索引结束不会立刻被判死）
+        if not _state.get("boundary_seen"):
+            _state["boundary_seen"] = True
+            _state["last_busy_at"] = now
+        return (False, "busy")
+    idle_min = _idle_exit_min(cfg)
+    idle = _idle_sec(cfg, now)
+    pid = int(_watch.get("pid") or 0)
+    if pid <= 0 or _watch.get("disabled"):
+        # 没有宿主可跟：只靠空闲退出，否则就是永久驻留
+        if idle_min and idle >= idle_min * 60.0:
+            return (True, "idle-timeout unbound(%.1fmin)" % (idle / 60.0))
+        return (False, "unbound")
+    if _same_process(pid, _watch.get("start_time")):
+        _state["last_busy_at"] = now   # 有人在用的服务不按时间判死：只等「宿主死 + 空闲」
+        return (False, "host-alive")
+    why = "host-dead starttime-mismatch" if _proc_alive(pid) else "host-dead"
+    since = now - float(_watch.get("claimed_at") or 0) if _watch.get("claimed_at") else 0.0
+    if idle_min and idle >= idle_min * 60.0:
+        return (True, "%s idle(%.1fmin)" % (why, idle / 60.0))
+    if since >= WATCH_EXIT_DEADLINE_SEC:
+        return (True, "%s %.0fs" % (why, since))
+    return (False, why)
+
+
+def _drain(grace):
+    """等队列空 + 没有 in-flight 请求，最多 grace 秒；返回是否已清空。"""
+    grace = max(0.0, float(grace or 0))
+    deadline = time.time() + grace
+    while True:
+        if _queue_len() <= 0 and int(_state.get("active") or 0) <= 0:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def watch_loop(cfg=None, server_holder=None):
+    global _watch_should_exit_streak
+    cfg = cfg or (_state.get("cfg") or {})
+    grace = float((cfg.get("service") or {}).get("shutdown_grace_sec") or 30)
+    while True:
+        time.sleep(WATCH_POLL_SEC)
+        try:
+            should, reason = watch_decision(cfg)
+            if not should:
+                _watch_should_exit_streak = 0
+                continue
+            # 连判两次：中间只要又来了一次活动/租约（索引刚开始、宿主刚重启），立刻清零继续干活
+            _watch_should_exit_streak += 1
+            if _watch_should_exit_streak < WATCH_EXIT_POLLS:
+                continue
+            should, reason2 = watch_decision(cfg)
+            if not should:
+                _watch_should_exit_streak = 0
+                continue
+            print("[vecserve] 服务收尾（%s）：先等队列/in-flight 结束（最多 %.0fs）再关闭"
+                  % (reason2, grace), flush=True)
+            drained = _drain(grace)
+            print("[vecserve] %s，服务关闭（优雅关闭 → os._exit 兜底）"
+                  % ("队列/in-flight 已清空" if drained
+                     else "等待超时（仍有 in-flight 请求），强制关闭"), flush=True)
+            try:  # 卸模型再退，让任务管理器里的内存立刻下去（退出流程不再回包）
+                _run_in_worker(_free_model, "rerank", timeout=30)
+                _run_in_worker(_free_model, "embed", timeout=30)
+            except Exception:
+                pass
+            srv = (server_holder or [None])[0]
+            if srv is not None:
+                try:
+                    srv.shutdown()   # 让 serve_forever 正常返回，由 main 收尾
+                    return
+                except Exception:
+                    pass
+            os._exit(0)              # 兜底：没有 server 引用（单测/非常规启动）时直接退
+        except Exception as e:
+            print("[vecserve] watch error %s: %s" % (type(e).__name__, e), flush=True)
+
+
+def start_watch(pid, cfg=None, server_holder=None, start_time=0.0):
+    """设置/解除宿主绑定并确保看门狗线程在跑（幂等，看门狗线程在 main 里无条件启动）。
+
+    pid<=0 = 解绑（索引进程接管完就解绑，别把服务锁死）。pid>0 同时记下：
+      - claimed_at：认领时刻（旧调用方没给启动时间时，用它分辨 pid 有没有被复用）
+      - start_time：宿主进程启动时间（给了就按它精确比对）
+    """
+    global _watch_thread_started
+    pid = int(pid or 0)
+    if pid > 0:
+        _watch["pid"] = pid
+        _watch["start_time"] = float(start_time or 0)
+        _watch["claimed_at"] = time.time()
+    else:
+        _watch["pid"] = 0
+        _watch["start_time"] = 0.0
+        _watch["claimed_at"] = 0.0
+    if not _watch_thread_started:
+        _watch_thread_started = True
+        threading.Thread(target=watch_loop, args=(cfg or _state.get("cfg"), server_holder),
+                         name="vec-watch", daemon=True).start()
+    return _watch["pid"]
+
+
+def watch_claim(body):
+    """处理 POST /watch：认领 / 让渡宿主绑定，返回给调用方的 JSON（便于自测）。
+
+    pid>0 时可选带 start_time：
+      - 带值：精确比对（0 表示无条件信任，测试/人工用）；
+      - 不带：从 /health 的 host_pid_start 取不到时也允许认领，但只按「启动时间更晚才算」
+        的兜底规则判定，且服务自身配置了 idle_exit_min —— 拿不到宿主启动时间也不会永久驻留。
+    """
+    body = body or {}
+    pid = int(body.get("pid") or 0)
+    if pid <= 0:
+        start_watch(0)
+        return {"ok": True, "watch_pid": 0, "watch_start_time": 0}
+    if "start_time" in body:
+        st = float(body.get("start_time") or 0)
+    else:
+        st = 0.0
+    start_watch(pid, start_time=st)
+    return {"ok": True, "watch_pid": _watch["pid"], "watch_start_time": _watch["start_time"]}
 
 
 def _proc_alive(pid):
@@ -275,26 +966,6 @@ def _proc_alive(pid):
         return True
     except Exception:
         return False
-
-
-def watch_loop():
-    while True:
-        time.sleep(3.0)
-        pid = _watch["pid"]
-        if pid and not _proc_alive(pid):
-            print("[vecserve] 宿主进程 %d 已退出，服务自动关闭" % pid, flush=True)
-            os._exit(0)
-
-
-def start_watch(pid):
-    global _watch_thread_started
-    pid = int(pid or 0)
-    if pid > 0:
-        _watch["pid"] = pid
-    if not _watch_thread_started:
-        _watch_thread_started = True
-        threading.Thread(target=watch_loop, daemon=True).start()
-    return _watch["pid"]
 
 
 _index_cache = {"sig": None, "idx": None}
@@ -326,6 +997,100 @@ def _vindex():
         import vindex as _v
         _vindex_mod[0] = _v
     return _vindex_mod[0]
+
+
+# ---- SEC-03：本机 token 鉴权 -------------------------------------------------
+# 为什么：原先 _guard() 只拦浏览器（Host/Origin/Sec-Fetch-Site），本机任意进程仍能
+# POST /shutdown（改服务生死归属）、/watch、/search（读全部记忆命中）、/embed（占满队列）。
+# 现在改为「除 GET /health 外都要带 token」：
+#   token 来源（优先级）：
+#     1) 环境变量 VECTOR_MEMORY_TOKEN —— 只读，不写盘（临时实例/不想留文件时用）；
+#     2) <data_dir>/service.token —— 不存在则生成 secrets.token_hex(24) 写入（尽量 0o600）。
+#   配置 service.auth === false 时整条关闭（启动打一行 warning）。
+#   **不打印 token 明文**：日志只说来源和路径。
+# 兼容：老服务 + 新客户端 OK（老服务不认这个头）；**新服务 + 老客户端 401，必须同时升级**。
+TOKEN_HEADER = "X-Vector-Token"
+TOKEN_FILE_NAME = "service.token"
+TOKEN_ENV = "VECTOR_MEMORY_TOKEN"
+
+
+def auth_enabled(cfg):
+    """配置开关：service.auth 缺省开；只有显式 false 才关（字符串 "false"/"0" 也认）。"""
+    v = ((cfg or {}).get("service") or {}).get("auth", True)
+    if isinstance(v, str):
+        return v.strip().lower() not in ("false", "0", "no", "off")
+    return v is not False and v is not None
+
+
+def resolve_token(cfg):
+    """返回 (token, source)。token 为空串 = 没拿到（放行并告警）。"""
+    env = os.environ.get(TOKEN_ENV)
+    if env is not None and env.strip():
+        return env.strip(), "env:" + TOKEN_ENV
+    data_dir = str(((cfg or {}).get("data_dir") or "")).strip()
+    if not data_dir:
+        return "", "no-data_dir"
+    path = os.path.join(data_dir, TOKEN_FILE_NAME)
+    try:
+        if os.path.exists(path):
+            with io.open(path, "r", encoding="utf-8") as f:
+                tok = (f.read() or "").strip()
+            if tok:
+                return tok, "file"
+        # 不存在（或内容为空）：生成一份。独占创建 → 两个实例同时启动不会互相覆盖。
+        os.makedirs(data_dir, exist_ok=True)
+        tok = secrets.token_hex(24)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            try:
+                os.write(fd, tok.encode("ascii"))
+            finally:
+                os.close(fd)
+        except FileExistsError:  # 别人先写了：用他写的那个
+            with io.open(path, "r", encoding="utf-8") as f:
+                tok = (f.read() or "").strip()
+        try:  # Windows 上 chmod 不改 ACL，但 POSIX 上要尽力收紧到 0o600
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return tok or "", "file"
+    except Exception as e:
+        print("[vecserve] 读取 token 文件失败（%s: %s）" % (type(e).__name__, e), flush=True)
+        return "", "error"
+
+
+_auth = {"enabled": False, "token": "", "source": "-"}
+
+
+def setup_token_auth(cfg):
+    """main() 启动时调一次：决定开关、取 token、打一行来源说明（不含明文）。"""
+    _auth["enabled"] = bool(auth_enabled(cfg))
+    _auth["token"] = ""
+    _auth["source"] = "-"
+    if not _auth["enabled"]:
+        print("[vecserve] WARNING token 鉴权已关闭（service.auth=false）：本机任何进程都能调 "
+              "/shutdown /watch /search /embed，仅建议临时调试用", flush=True)
+        return False
+    tok, source = resolve_token(cfg)
+    _auth["token"] = tok
+    _auth["source"] = source
+    if not tok:
+        print("[vecserve] WARNING 没拿到 token（%s）：本次放行所有端点，等同 service.auth=false。"
+              "请检查 data_dir 可写，或设 %s" % (source, TOKEN_ENV), flush=True)
+        return False
+    path = os.path.join(str(cfg.get("data_dir") or ""), TOKEN_FILE_NAME)
+    print("[vecserve] token 鉴权已开启（%s：%s），除 GET /health 外所有端点需 header %s"
+          % (source, path if source == "file" else TOKEN_ENV, TOKEN_HEADER), flush=True)
+    return True
+
+
+def token_ok(given):
+    """常量时间比较；token 不可用（放行模式）时恒真。"""
+    want = _auth.get("token") or ""
+    if not _auth.get("enabled") or not want:
+        return True
+    return hmac.compare_digest(str(given or "").encode("utf-8"), want.encode("utf-8"))
+
 
 
 def _host_name(value):
@@ -429,43 +1194,95 @@ def make_handler(cfg, server_holder):
                 raise BodyTooLarge("请求体太大（%d 字节，上限 %d）" % (n, self.MAX_BODY))
             return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
 
+        def _auth_guard(self):
+            """SEC-03：除 GET /health 外的端点都要 X-Vector-Token。
+
+            GET /health 保持免鉴权：插件靠它判「服务在不在、要不要拉起」，它也不返回任何
+            记忆内容；开关状态放在它的 auth 字段里，方便诊断。
+            """
+            if token_ok(self.headers.get(TOKEN_HEADER)):
+                return True
+            self.close_connection = True
+            self._send({"error": "unauthorized"}, 401)
+            return False
+
         def do_GET(self):
             if not self._guard():
                 return
+            if not self.path.startswith("/health") and not self._auth_guard():
+                return
             if self.path.startswith("/health"):
+                ws, peak, commit = _mem_snapshot()
                 self._send({"ok": True, "embed": _state["embed"] is not None,
                             "rerank": _state["rerank"] is not None,
                             "embed_error": _state["embed_err"], "rerank_error": _state["rerank_err"],
                             "model": os.path.basename(cfg["models"]["embed"]), "dim": _state["dim"],
-                            "rss_mb": rss_mb(), "uptime_s": int(time.time() - _state["t0"]),
+                            "rss_mb": ws, "uptime_s": int(time.time() - _state["t0"]),
                             "last_req_age_s": (round(time.time() - _state["last_req_at"], 1) if _state["last_req_at"] else None),
-                            "watch_pid": _watch["pid"]})
+                            # SEC-03：鉴权是否生效（true = 除 /health 外都要 X-Vector-Token）
+                            "auth": bool(_auth.get("enabled") and _auth.get("token")),
+                            "watch_pid": _watch["pid"],
+                            # M1-watchpid：认领时把 host_pid_start 原样回传即可精确识别宿主；
+                            # watchdog / no_watch 让调用方一眼看出这个实例会不会被宿主带走。
+                            "host_pid_start": _watch["start_time"],
+                            "watch_claimed_at": _watch["claimed_at"],
+                            "watch_disabled": bool(_watch.get("disabled")),
+                            "idle_exit_min": _idle_exit_min(cfg),
+                            "last_busy_age_s": (round(_idle_sec(cfg), 1) if _state.get("t0") else None),
+                            # R1：worker 线程是否活着 / 队列里积压多少（插件可据此判定要不要重启）
+                            "worker_alive": _worker_alive(), "queue_len": _queue_len(),
+                            # S-P1：实例身份。多实例并存时靠 service_pid 分辨是谁在答，
+                            # started_at 与 uptime_s 同基准点（ISO8601 本地时间）。
+                            "service_pid": os.getpid(), "started_at": started_at_iso(),
+                            # SVC：内存护栏/优雅关闭相关的可观测字段
+                            "peak_ws_mb": peak, "commit_mb": commit, "active": _state.get("active") or 0,
+                            "index_leases": _lease_alive(),
+                            "mem_reclaims": _state.get("mem_reclaims") or 0,
+                            "last_mem_event": _state.get("last_mem_event"),
+                            "token_budget": int((cfg.get("embed") or {}).get("token_budget")
+                                                or DEFAULT_TOKEN_BUDGET),
+                            "max_text_tokens": int((cfg.get("embed") or {}).get("max_text_tokens")
+                                                   or DEFAULT_MAX_TEXT_TOKENS),
+                            "embed_splits": _state.get("embed_splits") or 0,
+                            "embed_truncated": _state.get("embed_truncated") or 0})
             elif self.path.startswith("/stats"):
+                ws, peak, commit = _mem_snapshot()
                 self._send({"calls": _state["calls"], "last_ms": _state["last_ms"],
-                            "rss_mb": rss_mb(), "dim": _state["dim"],
+                            "rss_mb": ws, "peak_ws_mb": peak, "commit_mb": commit, "dim": _state["dim"],
                             "embed_ready": _state["embed"] is not None, "rerank_ready": _state["rerank"] is not None,
                             "unload_count": _state.get("unload_count") or 0,
-                            "last_unload_at": _state.get("last_unload_at")})
+                            "last_unload_at": _state.get("last_unload_at"),
+                            "trims": _state.get("trims") or 0, "last_trim_at": _state.get("last_trim_at"),
+                            "mem_reclaims": _state.get("mem_reclaims") or 0,
+                            "last_mem_event": _state.get("last_mem_event"),
+                            "active": _state.get("active") or 0, "index_leases": _lease_alive(),
+                            "embed_splits": _state.get("embed_splits") or 0,
+                            "embed_truncated": _state.get("embed_truncated") or 0,
+                            # S-P1：与 /health 同名同义的实例身份字段（既有键名一个没动）
+                            "service_pid": os.getpid(), "started_at": started_at_iso()})
             else:
                 self._send({"error": "not found"}, 404)
 
         def do_POST(self):
             if not self._guard():
                 return
+            if not self._auth_guard():
+                return
             try:
                 body = self._body()
                 t = time.time()
                 _state["last_req_at"] = t
                 if self.path.startswith("/embed"):
-                    v = do_embed(cfg, body.get("texts", []), body.get("kind", "document"))
+                    v, q_ms, i_ms = do_embed(cfg, body.get("texts", []), body.get("kind", "document"))
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
-                    self._send({"vectors": v.tolist(), "dim": int(v.shape[1]) if v.size else 0, "ms": ms})
+                    self._send({"vectors": v.tolist(), "dim": int(v.shape[1]) if v.size else 0,
+                                "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
                 elif self.path.startswith("/rerank"):
-                    s = do_rerank(cfg, body["query"], body.get("docs", []))
+                    s, q_ms, i_ms = do_rerank(cfg, body["query"], body.get("docs", []))
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
-                    self._send({"scores": s, "ms": ms})
+                    self._send({"scores": s, "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
                 elif self.path.startswith("/search"):
                     # 常驻进程内直接检索：省掉每次 spawn python 的约 250ms（每回合召回都走这条路）
                     vs = _vindex()
@@ -492,11 +1309,29 @@ def make_handler(cfg, server_holder):
                     # 回显请求参数，调用方据此确认服务端真的用了这次 query/k（不一致就回退 CLI）
                     self._send({"hits": list(hits), "info": info,
                                 "query": str(body.get("query") or ""), "k": body.get("k")})
+                elif self.path.startswith("/lease/release"):
+                    tok = body.get("token")
+                    self._send({"ok": _lease_drop(tok), "token": tok, "leases": _lease_alive()})
+                elif self.path.startswith("/lease"):
+                    sec = float(body.get("sec") or 300)
+                    tok = _lease_add(sec)
+                    self._send({"ok": True, "token": tok, "sec": sec, "leases": _lease_alive()})
                 elif self.path.startswith("/watch"):
-                    self._send({"ok": True, "watch_pid": start_watch(body.get("pid"))})
+                    # M1-watchpid：认领/让渡宿主绑定，用「确切进程」防 pid 复用误杀。
+                    #   pid>0 + start_time：认领（插件从 /health 的 host_pid_start 取到原值再回传）
+                    #   pid>0 不带 start_time：兼容旧调用方（无启动时间可验 → 按「启动时间更晚才算」
+                    #                          的兜底规则防误杀，见 watch_claim）；
+                    #                        显式 start_time=0 = 无条件信任（测试/人工用）
+                    #   pid<=0：解除绑定（索引进程临时接管后必须能解绑）
+                    self._send(watch_claim(body))
                 elif self.path.startswith("/shutdown"):
-                    self._send({"ok": True})
-                    threading.Thread(target=server_holder[0].shutdown, daemon=True).start()
+                    # SEC-03：以前直接 srv.shutdown()，排队/推理中的请求会被硬切。现在先回包，
+                    # 再后台走和 watch_loop 同一套收尾：_drain(grace) → srv.shutdown()，
+                    # 超时（或没有 server 引用）兜底 os._exit。
+                    grace = _shutdown_grace(cfg)
+                    self._send({"ok": True, "grace_sec": grace})
+                    threading.Thread(target=_graceful_exit, args=(cfg, server_holder, grace),
+                                     name="vec-shutdown", daemon=True).start()
                 else:
                     self._send({"error": "not found"}, 404)
             except BodyTooLarge as e:
@@ -512,15 +1347,27 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(SKILL_DIR, "config.json"))
     ap.add_argument("--watch-pid", type=int, default=0, help="宿主产物 PID；宿主退出后本服务自动关闭")
+    ap.add_argument("--no-watch", action="store_true",
+                    help="不绑定宿主进程（CLI/索引常驻模式：别的宿主退出不影响本服务）")
+    ap.add_argument("--watch-start-time", type=float, default=0.0, dest="watch_start_time",
+                    help="宿主进程启动时间（Unix 秒）：精确识别「同一个宿主」，防 pid 被复用后误判")
     args = ap.parse_args()
     cfg = json.load(open(args.config, encoding="utf-8"))
     _state["cfg"] = cfg
-    if args.watch_pid:
-        start_watch(args.watch_pid)
+    setup_token_auth(cfg)   # SEC-03：token 鉴权（service.auth=false 关闭）
+    holder = [None]
+    if args.no_watch:
+        _watch["disabled"] = True
+        print("[vecserve] --no-watch：不跟随宿主生命周期（索引/CLI 常驻模式），只靠空闲退出回收", flush=True)
+    # 看门狗线程常驻：即使启动时没有 watch pid，之后 /watch 也能随时认领/解绑
+    start_watch(args.watch_pid, cfg, holder, start_time=args.watch_start_time)
 
     import torch
     nth = int(cfg["service"].get("threads") or 12)
     torch.set_num_threads(max(1, min(nth, 32)))
+    # 先把常驻推理线程建好：之后所有 torch 并行区都只在这一个线程里进，
+    # torch/OpenMP 线程池因此只存在一份（不再按请求各长一套）。
+    _ensure_worker()
 
     from http.server import ThreadingHTTPServer
     host = str(cfg["service"].get("host", "127.0.0.1"))
@@ -538,17 +1385,40 @@ def main():
         )
         raise SystemExit(2)
 
-    holder = [None]
-    srv = ThreadingHTTPServer((host, port), make_handler(cfg, holder))
+    # 单实例护栏（S-P1）。Windows 的 SO_REUSEADDR 语义和 Linux 不一样：它不是
+    # SO_REUSEPORT，而是允许第二个进程把已被占用的端口再绑一次（结果两份进程抢答、
+    # 谁拿到连接看运气）。http.server.HTTPServer 默认 allow_reuse_address = 1，
+    # 于是「同一份 config 起第二个 vecserve」也会老老实实打印 listening，实测 /stats
+    # 被两个 pid 分别回答（calls/rss 来回跳）。这里显式关掉：第二个实例 bind 直接
+    # 拿到 WinError 10048，我们写清原因并非 0 退出，绝不静默进入 listening。
+    # 注意：holder 只创建一次（早于 start_watch），这里必须复用同一个列表——
+    # 否则看门狗永远拿不到 srv，优雅关闭会退化成 os._exit。
+    class _SingleInstanceHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    try:
+        srv = _SingleInstanceHTTPServer((host, port), make_handler(cfg, holder))
+    except OSError as e:
+        winerr = getattr(e, "winerror", None)
+        msg = ("[vecserve] 端口 %d 已被占用（可能已有 vecserve 在跑），本实例退出（%s%s）"
+               % (port, ("WinError %s: " % winerr) if winerr else "", e))
+        print(msg, flush=True)
+        print(msg, file=sys.stderr, flush=True)
+        sys.exit(1)
     holder[0] = srv
     print("[vecserve] listening %s:%d pid=%d" % (host, port, os.getpid()), flush=True)
-    # 预热：先在后台把 embed 模型加载好，健康检查在就绪前返回 embed:false
-    threading.Thread(target=get_embed, args=(cfg,), daemon=True).start()
+    # 预热：往常驻 worker 队列里排一条加载任务（模型加载也在 worker 线程上做，
+    # torch 线程池因此只长在它身上）；健康检查在就绪前返回 embed:false。
+    _submit(get_embed, cfg)
     threading.Thread(target=reclaim_loop, args=(cfg,), daemon=True).start()
     try:
         srv.serve_forever()
     finally:
         srv.server_close()
+        # 兜底：正常关闭路径是 watch_loop → srv.shutdown()（队列/in-flight 已清空），
+        # 这里只保证进程一定结束，不让解释器退出时的 atexit / 悬空线程把进程挂住。
+        print("[vecserve] 服务已退出 pid=%d" % os.getpid(), flush=True)
+        os._exit(0)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,10 @@ import { defaultDataDir } from './config.js'
 
 const unzstd = promisify(zstdDecompress)
 
+// 隐私披露（2026-12-01 隐私收敛）：实现放在 privacy.js（不 import 任何插件模块，避免循环 import）。
+// 这里继续导出同名，既有 import 不用改。
+import { TRANSCRIPTS_HINT, TRANSCRIPTS_CLEANUP, migrateImplicitAutoArchive, dirUsage, invalidateUsage, transcriptsUsage } from './privacy.js'
+export { TRANSCRIPTS_HINT, TRANSCRIPTS_CLEANUP, migrateImplicitAutoArchive, dirUsage, invalidateUsage, transcriptsUsage }
 export const PARSER_VERSION = 5
 
 const pad = (n) => String(n).padStart(2, '0')
@@ -459,6 +463,7 @@ export function createArchiver({ log = () => {}, readConfigImpl } = {}) {  let r
 
   async function status() {
     const { settings, outRoot, sessionsRoot } = await dirs()
+    const usage = dirUsage(outRoot)
     return {
       enabled: settings.enabled,
       sessionsDir: sessionsRoot,
@@ -468,6 +473,12 @@ export function createArchiver({ log = () => {}, readConfigImpl } = {}) {  let r
       lastAt,
       last,
       parserVersion: PARSER_VERSION,
+      // 隐私披露：归档目录体积（只数文件与字节，不读内容），设置页据此写「已写 N 个文件 · X MB」。
+      transcriptsFiles: usage.files,
+      transcriptsBytes: usage.bytes,
+      transcriptsMB: +(usage.bytes / 1048576).toFixed(1),
+      transcriptsHint: TRANSCRIPTS_HINT(outRoot),
+      transcriptsCleanup: TRANSCRIPTS_CLEANUP,
     }
   }
 

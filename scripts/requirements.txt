@@ -4,12 +4,16 @@
 # points pip at the CPU-only torch index so Windows does not pull a 2 GB CUDA
 # build.
 #
-# Floors, not pins: the engine is plain numpy + sentence-transformers API and
-# works across these lines. The setup script prints the exact versions it
-# installed, which is what belongs in a bug report.
+# These are FLOORS, not pins: the engine is plain numpy + sentence-transformers
+# API and works across these lines. The combination this release was tested on
+# lives in engine/requirements.txt (exact pins, including the +cpu build tag);
+# setup.ps1 prints the exact versions it installed, which is what belongs in a
+# bug report.
 
 numpy>=1.26
 torch>=2.2
 transformers>=4.44
 sentence-transformers>=3.0
 huggingface_hub>=0.23
+tokenizers>=0.20
+safetensors>=0.4

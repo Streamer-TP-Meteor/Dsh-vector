@@ -10,9 +10,21 @@ import {
   updateConfig,
   writeConfig,
 } from './config.js'
-import { buildIndex, health, normalizeHits, search, startService, stopService } from './engine.js'
+import { health, normalizeHits, search, startService, stopService } from './engine.js'
 import { pushEvent } from './events.js'
 import { activeJob, cancelJob, getJob, publicJob, startJob, summariseJobs } from './jobs.js'
+import {
+  TIER_LABELS,
+  TIER_MODES,
+  buildTierReport,
+  flushTierState,
+  noteExplicit,
+  scanTierVolumes,
+  tierSettings,
+} from './memory-tiers.js'
+import { volumesFor } from './tier-volumes.js'
+import { tiersExpandRoute } from './expand-route.js'
+import { startIndexTask } from './supervisor.js'
 import {
   labelFor,
   listProjects,
@@ -130,6 +142,9 @@ export function makeRoutes({
   session = null,
   archive = null,
   cards = null,
+  // /tiers 的体积卷来源（M1-T2）：默认走 worker + 指纹缓存；单测注入同步版/假 provider。
+  // 把它换成 scanTierVolumes 就退回「主线程同步扫」的老行为（会卡宿主，只建议单测/调试用）。
+  tierVolumes = volumesFor,
   log = () => {},
   ctx,
 } = {}) {
@@ -222,18 +237,6 @@ export function makeRoutes({
     return { ok: true, changed: true, warnings: [], config: next, restartHint, path: written?.path }
   }
 
-  const indexLabel = (stats) => {
-    const seconds = Number(stats?.seconds)
-    const files = Number(stats?.files)
-    const chunks = Number(stats?.chunks)
-    return [
-      `索引完成：${Number.isFinite(files) ? files : 0} 个文件、${Number.isFinite(chunks) ? chunks : 0} 块`,
-      `（新增 ${Number(stats?.new) || 0} / 复用 ${Number(stats?.reused) || 0}）`,
-      `${Number(stats?.dim) || 0} 维`,
-      `${Number.isFinite(seconds) ? seconds.toFixed(1) : '?'}s`,
-    ].join('')
-  }
-
   /**
    * 全量重建会让服务内存一路涨（实测每块约 +2.2MB，5000 块到 ~10GB，且不回落）。
    * 重建结束后如果 RSS 超过 `service.recycle_rss_mb`，就把服务重启一次把内存还回去：
@@ -251,7 +254,9 @@ export function makeRoutes({
       log('旧服务没有停下来，跳过重启（索引结果不受影响）')
       return { before: rss, restarted: false }
     }
-    const started = await startService(config, { onLine: (line) => log(line) })
+    // M1-watchpid：重启出来的服务必须跟原来的宿主走（watchPid 缺省是 process.pid，
+    // 也就是本宿主）—— 明确写出来，避免以后有人把它改成"不绑定"而留下孤儿服务。
+    const started = await startService(config, { onLine: (line) => log(line), watchPid: process.pid })
     const after = Number(started?.rss_mb) || null
     log(`服务已重启：embed=${Boolean(started?.embed)} 内存 ${after ? Math.round(after) + 'MB' : '未知'}`)
     return { before: rss, restarted: true, after }
@@ -261,21 +266,25 @@ export function makeRoutes({
     const force = body?.force === true
     const only = Array.isArray(body?.only) ? body.only.map(String) : undefined
     const { config } = await readConfig()
-    return startJob({
-      kind: 'index',
+    // F1：设置页按钮和 vmemory_index 工具、项目索引走同一个入口（任务内逐源；
+    // per_source=false 或 force 全量重建时整体一次，见 supervisor.startIndexTask）。
+    const started = startIndexTask(config, {
+      force,
+      only,
       label: force ? '全量重建索引' : '增量索引',
-      runner: async ({ log: jobLog, signal }) => {
-        const stats = await buildIndex(config, { force, only, signal, onLine: (line) => jobLog(line) })
-        jobLog(indexLabel(stats))
+      afterRun: async ({ log: jobLog, result }) => {
         try {
+          // 索引后按需重启服务回收内存：仍在任务体内，进度照旧写进任务日志
           const recycled = await recycleServiceIfBloated(config, jobLog)
-          if (recycled) stats.recycled = recycled
+          if (recycled) result.recycled = recycled
         } catch (error) {
           jobLog(`重启服务失败（不影响索引结果）：${error instanceof Error ? error.message : String(error)}`)
         }
-        return stats
       },
     })
+    // F3：only 一个源都没命中时直接给 400，而不是起一个必然 failed 的任务
+    if (!started.ok && started.code === 'no_matching_source') throw badRequest(started.error)
+    return started
   }
 
   async function cancelRoute(body) {
@@ -351,20 +360,15 @@ export function makeRoutes({
     if (action === 'index') {
       const name = String(body?.name ?? '').trim()
       const { config } = await readConfig()
-      return startJob({
-        kind: 'index',
+      // F1：项目索引也走统一入口；给了 name 只索引这个源，没给就走逐源全量增量。
+      const started = startIndexTask(config, {
+        force: false,
+        only: name ? [name] : undefined,
         label: name ? `索引项目 ${name}` : '索引全部源',
-        runner: async ({ log: jobLog, signal }) => {
-          const stats = await buildIndex(config, {
-            force: false,
-            only: name ? [name] : undefined,
-            signal,
-            onLine: (line) => jobLog(line),
-          })
-          jobLog(indexLabel(stats))
-          return stats
-        },
       })
+      // F3：源不存在 / 已被禁用时给 400，别起一个必然 failed 的任务
+      if (!started.ok && started.code === 'no_matching_source') throw badRequest(started.error)
+      return started
     }
     throw badRequest(`未知的项目操作：${action}`)
   }
@@ -531,6 +535,98 @@ export function makeRoutes({
     return { ok: true, available: true, ...cards.snapshot(config) }
   }
 
+  // ---- 分级记忆（S3a）：只读判档 + 建议模式 dry-run + 显式痕迹 -----------------
+  // 设计稿 stage4-S3-design-v06.md §5/§9/§10-S3a：
+  //  - 判档只读 stats/manifest/会话 manifest，不 walk 磁盘、不碰引擎；
+  //  - 建议模式只出清单，「批准」才写 config 的那一个 mode，写完不自动起索引；
+  //  - 显式动作（pin/expand/explicit）写 tier-state.json，自动命中不升温。
+  //
+  // M1-T2：体积闸原来在请求线程里同步扫 52 个源（实测 2,786ms），现在挪进 worker：
+  // 本函数只从缓存读卷（亚毫秒），冷/过期时后台刷新，响应顶层带 warming=true，
+  // 前端据此 3 秒后静默重拉（lib/client.js 的 TiersTab 已按此实现）。
+  async function tiersRoute() {
+    // 体积卷和其它输入并行：读 config/stats/manifest 本身是毫秒级，别串行叠加。
+    const { config } = await readConfig()
+    // 卷放在 try 里：worker 起不来也不能让设置页整页报错，退回「体积估不出来」的保守行。
+    let volumes = null
+    let warming = false
+    let volumeError = ''
+    try {
+      const survey = await tierVolumes(config, { log: (message) => note(message) })
+      volumes = survey?.volumes || null
+      warming = survey?.warming === true
+    } catch (error) {
+      volumeError = describeError(error)
+      note(`分级记忆：体积卷获取失败（${volumeError}），本次按「体积估不出来」出报告`)
+    }
+    // 顶层 volumes：buildTierReport 只替换体积这一项输入，stats/manifest/会话照常现读
+    // （别用 inputs 整体替换——那会把其它输入一起丢掉，行会变成 actualMode=unknown）。
+    const report = buildTierReport({ config, volumes })
+    return {
+      ok: true,
+      ...report,
+      modes: TIER_MODES,
+      labels: TIER_LABELS,
+      // 顶层 must-have：前端只认顶层 data.warming（不塞进 jobs/summary）。
+      warming: warming && volumeError === '',
+      volumeError,
+      job: activeJob() ? publicJob(activeJob()) : null,
+    }
+  }
+
+  async function tiersApproveRoute(body) {
+    const name = String(body?.name || '').trim()
+    const mode = String(body?.mode || '').trim()
+    if (!name) throw badRequest('缺少源名')
+    if (!TIER_MODES.includes(mode)) throw badRequest(`档位只能是 ${TIER_MODES.join(' / ')}`)
+    const { config } = await readConfig()
+    if (!tierSettings(config).enabled) {
+      throw badRequest('分级记忆未启用：先在「参数 → 分级记忆」打开总开关，再使用建议模式')
+    }
+    const fixed = Array.isArray(config.sources) ? config.sources : []
+    const projects = Array.isArray(config.project_sources) ? config.project_sources : []
+    const inFixed = fixed.some((item) => item && item.name === name)
+    if (!inFixed && !projects.some((item) => item && item.name === name)) {
+      throw badRequest(`找不到源：${name}`)
+    }
+    const apply = (list) => list.map((item) => (item && item.name === name ? { ...item, mode } : item))
+    const next = { ...config, sources: apply(fixed), project_sources: apply(projects) }
+    await writeConfig(next)
+    note(`分级记忆：${name} 的意图档改为「${TIER_LABELS[mode] || mode}」（需要重建该源后才生效）`)
+    flushTierState(next)
+    return {
+      ok: true,
+      changed: true,
+      name,
+      mode,
+      rebuildHint: '意图档已写入配置；该源还需要重建一次（维护页「立即增量索引」或对该源索引）才会真正换成新形态。不会自动开始索引。',
+    }
+  }
+
+  async function tiersMarkRoute(body) {
+    const name = String(body?.name || '').trim()
+    const action = String(body?.action || '').trim()
+    const allowed = { pin: '标星', unpin: '取消标星', expand: '展开', explicit: '显式使用' }
+    if (!name || !allowed[action]) throw badRequest('参数不完整（name + action: pin / unpin / expand / explicit）')
+    const { config } = await readConfig()
+    const row = noteExplicit(config, name, action, { flush: true })
+    note(`分级记忆：${name} ${allowed[action]}`)
+    return {
+      ok: true,
+      name,
+      action,
+      trace: row
+        ? {
+            pinned: row.pinned === true,
+            hit_count: row.hit_count || 0,
+            last_explicit_at: row.last_explicit_at || null,
+            last_expand_at: row.last_expand_at || null,
+            last_pin_at: row.last_pin_at || null,
+          }
+        : null,
+    }
+  }
+
   const ROUTES = [
     // state() 是 async：必须先 await 再展开，否则只拿到 {archive, cards}，
     // 设置页的版本/配置/索引/项目/服务五栏会全空（外部审计 HOST-01 实测发现的回归）。
@@ -567,8 +663,25 @@ export function makeRoutes({
     // 会话归档：GET 走兼容只读通道，POST 手动触发一次
     ['GET', '/archive', () => archiveStatusRoute()],
     ['POST', '/archive/run', ({ body }) => archiveRunRoute(body)],
+    // 分级记忆（S3a）：GET 只读判档+建议（dry-run），POST 只有「批准改档」「显式痕迹」「整源展开」。
+    ['GET', '/tiers', () => tiersRoute()],
+    ['POST', '/tiers/approve', ({ body }) => tiersApproveRoute(body)],
+    ['POST', '/tiers/mark', ({ body }) => tiersMarkRoute(body)],
+    // M1-T1：整源展开（体积闸 -> 意图档 full -> 起单源索引任务）。实现与错误映射都在 expand-route.js；
+    // 这里只接线，本文件不重复实现业务逻辑。
+    ['POST', '/tiers/expand', ({ body }) => tiersExpandRoute(body)],
   ]
   const BY_PATH = new Map(ROUTES.map(([method, path, handler]) => [path, { method, handler }]))
+
+  /**
+   * 路由表查找（按 path）：独立成函数是为了让 dispatch 不持有条目快照——单测可以换
+   * `routes.ROUTES` 里的 handler 来验错误映射，而改前那种「闭包直接抓 handler」的写法
+   * 会让替身永远不被调用（E5 曾因此假绿：打进去的 400 被真实 handler 的回包顶成 200）。
+   * @param {string} path 去掉前缀后的路径
+   */
+  function findRoute(path) {
+    return BY_PATH.get(path) || null
+  }
 
   /**
    * @param {object} req node-style request
@@ -596,7 +709,7 @@ export function makeRoutes({
       }
 
       const relative = path.startsWith(PREFIX) ? path.slice(PREFIX.length) : null
-      const entry = relative ? BY_PATH.get(relative) : null
+      const entry = relative ? findRoute(relative) : null
       if (!entry) return json(res, 404, { ok: false, error: `未知接口：${raw.pathname}` })
       if (entry.method !== method) {
         return json(res, 405, { ok: false, error: `接口只支持 ${entry.method}` })
@@ -618,7 +731,11 @@ export function makeRoutes({
       const value = await entry.handler({ body, url: raw, req })
       return json(res, 200, value)
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : 500
+      // 错误码来源不止一个：本文件的 HttpError，以及 expand-route.js 的 ExpandRouteError
+      // （它刻意不反 import 本文件以免成环，只保证带 status/code/hint/jobId）。
+      // 所以这里接受「任何带有限 status 的错误对象」，其余一律 500。
+      const declared = Number(error?.status)
+      const status = error instanceof HttpError ? error.status : Number.isFinite(declared) && declared >= 400 ? declared : 500
       if (status >= 500) {
         try {
           log(`[vector-memory] ${method} ${raw.pathname} 失败：${describeError(error)}`)
@@ -627,11 +744,19 @@ export function makeRoutes({
           // ignore
         }
       }
-      return json(res, status, { ok: false, error: describeError(error) })
+      // code/hint/jobId 只在有值时出现：普通错误（含 HttpError）的响应形状与改前一致，只多两个 null 键。
+      const payload = {
+        ok: false,
+        error: describeError(error),
+        code: error?.code || null,
+        hint: error?.hint || null,
+        jobId: error?.jobId || null,
+      }
+      return json(res, status, payload)
     }
   }
 
-  return { route, state, searchRoute, configRoute, indexRoute, serviceRoute, projectsRoute, sessionState, archiveStatusRoute, archiveRunRoute, cardsStatusRoute, ROUTES }
+  return { route, findRoute, state, searchRoute, configRoute, indexRoute, serviceRoute, projectsRoute, sessionState, archiveStatusRoute, archiveRunRoute, cardsStatusRoute, tiersRoute, tiersApproveRoute, tiersMarkRoute, tiersExpandRoute, ROUTES }
 }
 
 /** Present one Fetch request as the node-style req the dispatcher already speaks. */
@@ -702,7 +827,7 @@ function responseSink() {
  */
 export function registerVectorMemoryRoutes(
   ctx,
-  { version, meta = null, supervisor, recall = null, projects = null, session = null, archive = null, cards = null, log } = {},
+  { version, meta = null, supervisor, recall = null, projects = null, session = null, archive = null, cards = null, tierVolumes, log } = {},
 ) {
   const note = (message) => {
     try {
@@ -711,7 +836,7 @@ export function registerVectorMemoryRoutes(
       // ignore
     }
   }
-  const routes = makeRoutes({ version, meta, supervisor, recall, projects, session, archive, cards, log, ctx })
+  const routes = makeRoutes({ version, meta, supervisor, recall, projects, session, archive, cards, tierVolumes, log, ctx })
   const ENDPOINTS = routes.ROUTES.map(([method, path]) => ({ path: `${PREFIX}${path}`, methods: [method] }))
 
   const asFetch = async (request) => {

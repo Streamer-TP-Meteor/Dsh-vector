@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { configPath, ensureCardsSource, readConfig } from './config.js'
-import { buildIndex, engineStatus, stopServiceSync } from './engine.js'
-import { startJob, waitIdle } from './jobs.js'
+import { engineStatus, stopServiceSync } from './engine.js'
+import { waitIdle } from './jobs.js'
 import { recallScopeFor, projectScopeOnly, registerProject } from './projects.js'
+import { humanStatsFromMessages, shouldAutoRegister } from './register-policy.js'
 import { pushEvent } from './events.js'
 import { PROMPT_SECTION } from './prompt.js'
 import { createSources } from './sources.js'
@@ -27,7 +28,7 @@ const PACKAGE = (() => {
   }
 })()
 
-const VERSION = PACKAGE.version || '0.0.0'
+const VERSION = PACKAGE.version || '0.0.0' // 3.0.0 起：<插件代>.<代内交付批次>.<批内修订>（见 README「版本号与兼容声明」）
 
 /**
  * Version display metadata. `version` itself stays strict semver, so the DSH
@@ -75,6 +76,10 @@ function installExitCleanup(log) {  try {
     if (typeof process.once !== 'function') return
     process.once('exit', () => {
       try {
+        // 冒烟套件会 import 真入口并 apply()，退出钩子会按 config 指向的端口关服务；
+        // 而测试用的是生产 config 的副本（port 8479），实测在 run-all 里连续误杀现役服务。
+        // 测试进程用这个环境变量短路，宿主机照旧走 exit_with_dsh。
+        if (process.env.DSH_VECTOR_MEMORY_NO_EXIT_CLEANUP) return
         if (!exitWithDshEnabled()) return
         stopServiceSync()
       } catch {
@@ -114,7 +119,40 @@ function withTimeout(promise, ms, fallback = null) {
  * Everything here is best-effort: no workingDirectory service, an unreadable
  * config, or a busy job queue all just skip the step.
  */
-function installProjects(ctx, log) {
+/**
+ * S2-8：项目自动索引的统一入口。
+ *
+ * 以前这里直接 `buildIndex(config)` 整单跑——打开一个新项目就等于把整库重算一遍，
+ * 实测一次非手动触发跑了 1306 秒。现在交给 supervisor：
+ *   1. findSourceForRoot 找到这个目录对应的那一条源（找不到就放弃，绝不放宽成全库）；
+ *   2. 用启动档同口径的估算器算这条源要跑多少块，超过 index.auto_max_chunks 只 hint；
+ *   3. 通过后只对这条源发 `--only`。
+ * 这个函数是导出的，单测可以直接调它（不需要装 DSH 宿主）。
+ */
+export async function runProjectIndex({ supervisor = null, config, root, log = () => {} } = {}) {
+  if (!supervisor || typeof supervisor.indexProjectRoot !== 'function') {
+    log(`项目自动索引跳过：守护进程未初始化（${root}）`)
+    return { ok: false, code: 'no_supervisor', decision: 'skip' }
+  }
+  let result
+  try {
+    result = await supervisor.indexProjectRoot(config, root, { label: `索引项目 ${root}` })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    log(`项目自动索引失败（已忽略）：${message}`)
+    return { ok: false, code: 'error', error: message }
+  }
+  if (result?.code === 'no_matching_source') {
+    // 关键：找不到对应源时**不能**退化成全库索引（那是 1306 秒事故的形状）。
+    pushEvent('warn', `项目自动索引已跳过：${root} 不在任何索引源里（不会退化成全库索引）`)
+    log(`项目自动索引已跳过：目录不在任何索引源里（${root}）`)
+  } else if (result?.code === 'over_limit') {
+    log(`项目自动索引暂缓：${result.plan?.reason || '预计体量超过上限'}`)
+  }
+  return result
+}
+
+function installProjects(ctx, log, { supervisor = null } = {}) {
   const agents = new Map()
   const lastIndex = new Map()
 
@@ -140,13 +178,13 @@ function installProjects(ctx, log) {
         try {
           await waitIdle(120000)
           const { config } = await readConfig()
-          const started = startJob({
-            kind: 'index',
-            label: `索引项目 ${root}`,
-            runner: async ({ log: jobLog, signal }) => buildIndex(config, { onLine: (line) => jobLog(line), signal }),
-          })
-          if (started.ok) log(`开始索引项目（后台）：${root}`)
-          else log(`项目索引未启动：${started.error}`)
+          // S2-8：只索引 root 对应的那一条源，并受 auto_max_chunks 闸门约束。
+          const result = await runProjectIndex({ supervisor, config, root, log })
+          if (result?.ok && result.started?.ok) {
+            log(`开始索引项目（后台，仅 ${result.source?.label || root}）：${root}`)
+          } else if (result?.ok === false && result.code !== 'no_matching_source' && result.code !== 'over_limit') {
+            log(`项目索引未启动（${result.code || 'unknown'}）：${result.error || ''}`)
+          }
         } catch (error) {
           log(`项目索引失败（已忽略）：${error instanceof Error ? error.message : String(error)}`)
         }
@@ -155,33 +193,77 @@ function installProjects(ctx, log) {
     timer.unref?.()
   }
 
-  const ensureProject = async (agent) => {
+  // S3a-3：登记时机从「会话创建时」挪到「首条本人消息之后」。
+  // 会话创建那次 ensureProject 只解析 scope（registration:'pending'），等
+  // agent/pre-step 拿到 userTurns>=1 后再按内容量分档登记；同一 entry 只登记一次。
+  const registerSource = async (entry, { humanChars = 0 } = {}) => {
+    entry.registration = 'running'
+    try {
+      const result = await registerProject(entry.root, { auto: true, candidate: { sessions: 1, humanChars } })
+      entry.tier = result?.tier ?? null
+      entry.covered = Boolean(result?.covered)
+      entry.registered = Boolean(result?.ok && !result.skipped && (result.added || result.source))
+      if (result?.ok && result.added) {
+        log(`已登记跨盘项目源：${result.source.label}（${entry.root}）· 档位 ${result.tier || 'full'}`)
+        pushEvent('info', `已登记项目源 ${result.source.label}（${result.tier || 'full'}）：${entry.root}`)
+        if (result.why) log(`登记理由：${result.why}`)
+      } else if (result?.skipped) {
+        // none 档：不写 config，但留一行理由，方便排查「这个目录怎么没索引」。
+        log(`项目源不建议登记（${result.tier || 'none'}）：${result.why || ''} —— ${entry.root}`)
+      } else if (result && result.ok === false) {
+        log(`项目源未登记（${result.reason}）`)
+      }
+      return result
+    } catch (error) {
+      entry.registration = 'error'
+      log(`项目源登记失败（已忽略）：${error instanceof Error ? error.message : String(error)}`)
+      return null
+    } finally {
+      if (entry.registration === 'running') entry.registration = 'done'
+    }
+  }
+
+  const scheduleForEntry = (entry, settings) => {
+    if (settings.auto_index === false) return
+    if (entry.covered) return
+    if (entry.tier === 'none') return
+    scheduleIndex(entry.root)
+  }
+
+  const ensureProject = async (agent, { userTurns = 0, humanChars = 0 } = {}) => {
     if (!agent?.id) return null
+    const canRegister = shouldAutoRegister({ userTurns })
     const cached = agents.get(agent.id)
-    if (cached && Date.now() - cached.at < 60000) return cached
+    if (cached && Date.now() - cached.at < 60000) {
+      // 会话创建那次只算过 scope；第一条本人消息到了就补登记，并刷新 scope，
+      // 让本轮召回立刻带上刚登记的源（否则第一轮永远搜不到项目正文）。
+      if (canRegister && cached.registration === 'pending') {
+        const { config } = await readConfig()
+        const settings = config.project_index || {}
+        await registerSource(cached, { humanChars })
+        cached.scope = await recallScopeFor(cached.root, { scoped: settings.recall_scoped !== false })
+        cached.at = Date.now()
+        scheduleForEntry(cached, settings)
+      }
+      return cached
+    }
     const root = await resolveRoot(agent)
     if (!root) return cached ?? null
     const { config } = await readConfig()
     const settings = config.project_index || {}
-    let result = null
-    if (settings.auto_register !== false) {
-      result = await registerProject(root)
-      if (result?.ok && result.added) {
-        log(`已登记跨盘项目源：${result.source.label}（${root}）`)
-        pushEvent('info', `已登记项目源 ${result.source.label}：${root}`)
-      } else if (result && result.ok === false) {
-        log(`项目源未登记（${result.reason}）`)
-      }
-    }
-    const scope = await recallScopeFor(root, { scoped: settings.recall_scoped !== false })
-    const entry = { root, scope, at: Date.now() }
+    const entry = { root, scope: null, at: Date.now(), registration: 'pending', tier: null, registered: false, covered: false }
     agents.set(agent.id, entry)
-    if (settings.auto_index !== false && !result?.covered) scheduleIndex(root)
+    if (settings.auto_register === false) entry.registration = 'off'
+    else if (canRegister) await registerSource(entry, { humanChars })
+    entry.scope = await recallScopeFor(root, { scoped: settings.recall_scoped !== false })
+    entry.at = Date.now()
+    scheduleForEntry(entry, settings)
     return entry
   }
 
   return {
     ensureProject,
+    scheduleIndex,
     scopeFor: (agentId) => agents.get(agentId)?.scope ?? null,
     rootFor: (agentId) => agents.get(agentId)?.root ?? null,
     forget: (agentId) => agents.delete(agentId),
@@ -584,7 +666,11 @@ function installAutoRecall(ctx, log, projects = null, prefs = null, cards = null
           if (shouldRun) {
             if (recallAttempts.size > 512) recallAttempts.clear()
             recallAttempts.set(turnKey, used + 1)
-            const entry = projects ? await projects.ensureProject(agent) : null
+            // S3a-3：登记放在「首条本人消息之后」——这里已经有真人消息了，才允许登记。
+            const human = humanStatsFromMessages(messages)
+            const entry = projects
+              ? await projects.ensureProject(agent, { userTurns: human.userTurns, humanChars: human.humanChars })
+              : null
             if (entry?.root && prefs) void prefs.rememberRoot(id, entry.root).catch(() => {})
             const resolved = prefs ? await prefs.resolve({ sessionId: id, root: entry?.root ?? null }) : null
             const disabled = resolved?.recall === 'off'
@@ -700,7 +786,7 @@ export function apply(ctx, config = {}) {
     }
 
     if (options.prompt) installPromptSection(ctx, log)
-    const projectsRuntime = options.projects ? installProjects(ctx, log) : null
+    const projectsRuntime = options.projects ? installProjects(ctx, log, { supervisor }) : null
     if (options.prompt) installAwareness(ctx, log, { prefs: prefsRuntime, projects: projectsRuntime })
     const handoffRuntime = options.prompt ? installHandoff(ctx, log, { prefs: prefsRuntime, projects: projectsRuntime }) : null
     const cardsRuntime = options.recall ? createCards({ log }) : null

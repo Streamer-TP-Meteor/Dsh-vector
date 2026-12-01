@@ -1,0 +1,126 @@
+{
+  "python": "",
+  "data_dir": "",
+  "models": {
+    "embed": "Qwen/Qwen3-Embedding-0.6B",
+    "rerank": "Qwen/Qwen3-Reranker-0.6B"
+  },
+  "service": {
+    "max_concurrent": 6,
+    "host": "127.0.0.1",
+    "port": 8479,
+    "threads": 12,
+    "start_timeout_sec": 90,
+    "prewarm": true,
+    "restart_on_crash": true,
+    "exit_with_dsh": true,
+    "rerank_idle_unload_min": 5,
+    "embed_idle_unload_min": 0,
+    "recycle_rss_mb": 3000,
+    "recycle_idle_min": 10,
+    "allow_remote": false
+  },
+  "embed": {
+    "dim": 1024,
+    "query_instruction": "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ",
+    "batch": 32
+  },
+  "sources": [],
+  "chunk": {
+    "max_chars": 1200,
+    "min_chars": 40,
+    "split_long": false,
+    "split_chars": 700
+  },
+  "search": {
+    "k": 5,
+    "candidates": 50,
+    "rerank": false,
+    "rerank_top": 16,
+    "rrf_k": 60,
+    "max_snippet": 300,
+    "ident_boost": 1.5
+  },
+  "outline": {
+    "enabled": true,
+    "per_src": 4,
+    "max_sources": 4,
+    "max_topics": 3,
+    "max_chars": 700
+  },
+  "index": {
+    "auto": true,
+    "on_startup": false,
+    "interval_min": 0,
+    "startup_delay_sec": 10,
+    "timeoutSec": 1800,
+    "per_source": true,
+    "auto_max_chunks": 2000,
+    "startup_recent_days": 0,
+    "hot_days": 30
+  },
+  "project_sources": [],
+  "project_index": {
+    "auto_register": true,
+    "auto_index": true,
+    "recall_scoped": true,
+    "extensions": [
+      ".md",
+      ".mdx",
+      ".txt",
+      ".rst"
+    ],
+    "max_files": 200,
+    "max_file_kb": 512,
+    "max_pdf_kb": 8192,
+    "exclude_dirs": [],
+    "code_index": true,
+    "max_symbols_per_file": 20
+  },
+  "recall": {
+    "enabled": true,
+    "k": 3,
+    "min_cos": 0.45,
+    "weak_cos": 0.55,
+    "max_chars": 1000,
+    "timeout_ms": 2000,
+    "rerank": false,
+    "min_query_chars": 6,
+    "require_context": false,
+    "show_date": true,
+    "stale_days": 180
+  },
+  "ui": {
+    "language": "auto"
+  },
+  "cards": {
+    "enabled": true,
+    "k": 1,
+    "min_score": 12,
+    "max_chars": 320
+  },
+  "handoff": {
+    "enabled": true,
+    "max_sessions": 3,
+    "max_chars": 560,
+    "transcripts_dir": "",
+    "sessions_dir": "",
+    "auto_archive": false,
+    "archive_interval_min": 120
+  },
+  "memory_tiers": {
+    "enabled": true,
+    "hot_days": 30,
+    "auto_demote": false,
+    "trace_file": "tier-state.json",
+    "suggest_top": 10,
+    "hot_max_chunks": 3000
+  },
+  "_comment": [
+    "dsh-vector-memory 引擎配置模板（完整版，首次运行时插件会把它复制到 ~/.dsh/vector-memory/config.json）。",
+    "模板里**不放任何个人绝对路径**：python / data_dir 留空 = 自动探测；模型写 HuggingFace 仓库名（本机缓存或联网时自动下载）。",
+    "想改用本地模型目录时，把 models.embed / models.rerank 改成绝对路径即可。",
+    "引擎 CLI 直接用这份配置也能跑（search/index/serve 都可用）；插件侧会在读写时再与内置默认值深度合并。",
+    "隐私：handoff.auto_archive 默认 false（不把会话正文落盘）；需要归档时在 设置 → 向量记忆 → 参数 里显式打开。"
+  ]
+}

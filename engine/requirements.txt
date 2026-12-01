@@ -1,0 +1,16 @@
+# dsh-vector-memory 引擎（Python）运行依赖 —— 从开发机 venv 实测导出（pip freeze 口径）。
+# 实测解释器：CPython 3.12.13
+# torch 带 +cpu 本地构建标记，普通 pip 装不上，须走 CPU 索引：
+#   pip install --index-url https://download.pytorch.org/whl/cpu torch==<下面那一行去掉 +cpu 前的版本>
+# 有 GPU 的机器去掉 +cpu 装默认 wheel，其余包版本照本文件。
+# 装法：python -m venv <venv> && <venv>/Scripts/pip install -r requirements.txt
+
+torch==2.14.0+cpu
+transformers==5.17.0
+sentence-transformers==6.1.0
+tokenizers==0.23.2
+safetensors==0.8.0
+huggingface-hub==1.33.0
+numpy==2.5.3
+scipy==1.18.1
+pypdf==7.1.0

@@ -37,6 +37,51 @@ const FALLBACK_RECALL = {
   stale_days: 180,
 }
 
+// S3b C1：文件卡/目录卡只是目录级摘要（正文没切块），自动召回里也要交代怎么展开。
+// 「…」是占位符，formatHits 会替换成真实 path / 源名。
+export const CARD_HINT = '   ↳ 只是文件卡，正文未索引：vmemory_expand(path="…")'
+export const COLD_HINT = '   ↳ 冷项目，正文未索引：vmemory_expand(scope="source", name="…")（分钟级，可取消）'
+
+/** 命中 kind → 自动召回里的前缀（只有卡才加，正文保持旧样子）。 */
+function kindPrefix(kind) {
+  if (kind === 'file_card') return '[文件卡] '
+  if (kind === 'catalog_card') return '[目录卡·冷项目] '
+  return ''
+}
+
+/** 卡的展开提示；正文返回空串。 */
+function kindHint(kind, hit) {
+  const safe = (value) => String(value ?? '').replace(/"/g, "'")
+  if (kind === 'file_card') return CARD_HINT.replace('…', safe(hit.path))
+  if (kind === 'catalog_card') {
+    const name = String(hit.source || '').trim() || safe(String(hit.path || '').split('/')[0] || '')
+    return COLD_HINT.replace('…', safe(name))
+  }
+  return ''
+}
+
+/**
+ * 自动召回的选条：正文在前、卡在后。
+ * 卡只给 1 个名额，且只在 k>=3 时给 —— 卡是「去哪儿找正文」的线索，不能挤掉真正的正文命中。
+ * @param {object[]} hits 已过相似度阈值、按分数排好的命中
+ * @param {number} k 总名额
+ */
+export function pickRecallHits(hits, k) {
+  const limit = Math.max(1, Math.floor(Number(k) || 0) || 1)
+  const cardSlots = limit >= 3 ? 1 : 0
+  const bodySlots = Math.max(0, limit - cardSlots)
+  const body = []
+  const cards = []
+  for (const hit of hits || []) {
+    const kind = String(hit?.kind || 'body')
+    if (kind === 'file_card' || kind === 'catalog_card') cards.push(hit)
+    else body.push(hit)
+  }
+  // 上游一般已排序，这里显式再排一次，防止多通道合并后顺序不可靠。
+  cards.sort((a, b) => (Number(b?.cos) || 0) - (Number(a?.cos) || 0))
+  return [...body.slice(0, bodySlots), ...cards.slice(0, cardSlots)]
+}
+
 function clampNumber(value, min, max, fallback) {
   const number = Number(value)
   if (!Number.isFinite(number)) return fallback
@@ -74,13 +119,15 @@ export function lastUserText(messages) {
   return ''
 }
 
-function formatHits(hits, maxChars, weakCos = 0, options = {}) {
+export function formatHits(hits, maxChars, weakCos = 0, options = {}) {
   const showDate = options.showDate !== false
   const staleDays = Number.isFinite(options.staleDays) ? options.staleDays : 180
   const now = Date.now()
   const blocks = []
+  const hinted = new Set()
   let used = 0
   for (const hit of hits) {
+    const kind = String(hit?.kind || 'body')
     const where = [hit.path, hit.line].filter((value) => value != null && value !== '').join(':')
     const weak = weakCos > 0 && Number.isFinite(hit.cos) && hit.cos < weakCos
     // 日期是「这条还作不作数」的唯一客观线索：模型看到 3 个月前的决策才会想到可能有更新的。
@@ -91,9 +138,18 @@ function formatHits(hits, maxChars, weakCos = 0, options = {}) {
       const stale = Number.isFinite(ageDays) && ageDays > staleDays
       stamp = `（${hit.date}${stale ? '，较早' : ''}）`
     }
-    const head = `${blocks.length + 1}. ${where}${hit.heading ? ` · ${hit.heading}` : ''}${stamp}${weak ? '（弱相关，仅供参考）' : ''}`
+    const head = `${blocks.length + 1}. ${kindPrefix(kind)}${where}${hit.heading ? ` · ${hit.heading}` : ''}${stamp}${weak ? '（弱相关，仅供参考）' : ''}`
     const snippet = String(hit.snippet ?? '').replace(/\s+/g, ' ').trim()
-    const block = snippet ? `${head}\n   ${snippet}` : head
+    const parts = [snippet ? `${head}\n   ${snippet}` : head]
+    // 同一种卡一次只解释一遍，避免 3 条卡把 1000 字符预算吃掉。
+    if (!hinted.has(kind)) {
+      const hint = kindHint(kind, hit)
+      if (hint) {
+        hinted.add(kind)
+        parts.push(hint)
+      }
+    }
+    const block = parts.join('\n')
     if (used + block.length > maxChars) break
     blocks.push(block)
     used += block.length + 1
@@ -250,7 +306,9 @@ export function createRecall({ log = () => {}, searchImpl = engineSearch, readCo
         })
         const all = normalizeHits(raw?.hits)
         const bestCos = all.reduce((best, hit) => (Number.isFinite(hit.cos) && hit.cos > best ? hit.cos : best), 0)
-        const hits = all.filter((hit) => !Number.isFinite(hit.cos) || hit.cos >= minCos).slice(0, k)
+        const eligible = all.filter((hit) => !Number.isFinite(hit.cos) || hit.cos >= minCos)
+        // 正文优先，卡最多 1 条：卡只是「正文在哪儿」的线索（S3b C1）。
+        const hits = pickRecallHits(eligible, k)
         const weakCount = hits.filter((hit) => Number.isFinite(hit.cos) && hit.cos < weakCos).length
         const showDate = recall.show_date !== false
     const staleDays = clampNumber(recall.stale_days, 1, 3650, 180)
