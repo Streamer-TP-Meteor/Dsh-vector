@@ -261,13 +261,18 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
         additionalProperties: true,
         properties: {
           ok: { type: 'boolean' },
-          service: { type: 'object', additionalProperties: true },
+          service: {
+            type: 'object',
+            additionalProperties: true,
+            properties: { snapshot: { type: 'object', additionalProperties: true } },
+          },
           index: { type: 'object', additionalProperties: true },
         },
       },
       render: (args, value) => textBlocks(
         [
           `service: ${value.service?.running ? 'running' : 'stopped'} · ${value.service?.url || ''} · rss ${value.service?.rssMb ?? '?'} MB`,
+          `snapshot: ${value.service?.snapshot?.state || 'n/a'} · builds ${value.service?.snapshot?.build_count ?? 0} · fallbacks ${value.service?.snapshot?.fallback_count ?? 0}`,
           `index: ${value.index?.chunks ?? '?'} chunks / ${value.index?.files ?? '?'} files · dim ${value.index?.dim ?? '?'} · built ${value.index?.builtAt || 'never'}`,
           'recall: ' +
             (value.recall
@@ -290,6 +295,7 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
           rssMb: state.service.rssMb,
           calls: state.service.calls,
           rerank: state.service.rerank,
+          snapshot: state.service.snapshot ?? null,
         },
         index: {
           chunks: state.index.chunks,

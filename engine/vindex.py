@@ -10,6 +10,7 @@
 依赖：只用标准库 + numpy（CLI 侧）。真正的模型推理在 vecserve.py（另一个 python 环境）里。
 """
 import os, sys, json, re, glob, time, math, hashlib, struct, zlib, threading, socket, subprocess, urllib.request, urllib.error, codecs, fnmatch
+from collections import Counter
 
 import numpy as np
 
@@ -620,7 +621,7 @@ class _ServiceLease(object):
         return self
 
 
-def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None):
+def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None, detail=None):
     """kind: query | document。返回 float32 [n, dim]（已 L2 归一化）。
 
     sink: 可选回调 sink(part_texts, part_vecs)，每批算完立刻回调一次。
@@ -629,6 +630,9 @@ def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0,
     reused/t_start: 只影响 verbose 进度行（复用块数、速率与剩余时间估计），不改变结果。
     """
     out = []
+    embed_q_ms = 0
+    embed_i_ms = 0
+    embed_had_timing = False
     t0 = float(t_start) if t_start else time.time()
     total = len(texts)
     batch = int(cfg["embed"].get("batch", 8))
@@ -644,6 +648,12 @@ def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0,
             raise RuntimeError("embed 返回向量条数不符（期望 %d，实际 %s）"
                                % (len(part), len(vecs) if isinstance(vecs, list) else type(vecs).__name__))
         out.extend(vecs)
+        if detail is not None:
+            qv, iv = r.get("queue_ms"), r.get("infer_ms")
+            if isinstance(qv, (int, float)) and isinstance(iv, (int, float)):
+                embed_q_ms += int(qv)
+                embed_i_ms += int(iv)
+                embed_had_timing = True
         if sink is not None:
             try:
                 # 与函数末尾同一口径（按行 L2 归一化）：逐批做和整批做结果逐位相同，
@@ -669,6 +679,9 @@ def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0,
     if a.size:
         n = np.linalg.norm(a, axis=1, keepdims=True)
         a = a / np.maximum(n, 1e-9)
+    if detail is not None:
+        detail["queue_infer"] = ({"queue_ms": embed_q_ms, "infer_ms": embed_i_ms}
+                                  if embed_had_timing else None)
     return a
 
 
@@ -2192,7 +2205,7 @@ def _load_json(path, default):
         return default
 
 
-def _load_meta(p):
+def _load_meta(p, serving=False):
     if not os.path.exists(p["meta"]):
         return []
     rows = []
@@ -2200,7 +2213,15 @@ def _load_meta(p):
         for line in f:
             line = line.strip()
             if line:
-                rows.append(json.loads(line))
+                row = json.loads(line)
+                if serving:
+                    # emb 是构建/增量索引时用于生成向量的原文，hash 是增量对齐键；
+                    # 常驻检索只读 vectors + 紧凑快照，从不读这两项。若先整份载入再 pop，
+                    # Python/Windows 分配器常把已释放的数十 MB 留在 arena 里不归还，
+                    # 所以服务必须在解析后、对象落堆前就丢弃它们。
+                    row.pop("emb", None)
+                    row.pop("hash", None)
+                rows.append(row)
     return rows
 
 
@@ -2903,11 +2924,11 @@ class index_lock(object):
         return False
 
 
-def load_index(cfg):
+def load_index(cfg, serving=False):
     p = paths(cfg)
     if not os.path.exists(p["vectors"]) or not os.path.exists(p["meta"]):
         raise RuntimeError("索引还不存在，先跑：python vsearch.py index")
-    meta = _load_meta(p)
+    meta = _load_meta(p, serving=serving)
     vec = np.load(p["vectors"])
     ch = _load_json(p["tokens"], {}).get("ch", [])
     if len(meta) != len(vec) or len(ch) != len(meta):
@@ -2971,7 +2992,8 @@ class BM25:
         sc = np.zeros(self.N, dtype=np.float32)
         if not q:
             return sc
-        for t in set(_qtokens(q)):
+        # 词项按固定顺序累加，避免 set 的哈希顺序引入 float32 末位差（影响并列名次）。
+        for t in sorted(set(_qtokens(q))):
             df = self.df.get(t)
             if not df:
                 continue
@@ -2981,6 +3003,172 @@ class BM25:
                 if c:
                     dl = len(d)
                     sc[i] += idf * c * (self.k1 + 1) / (c + self.k1 * (1 - self.b + self.b * dl / self.avgdl))
+        return sc
+
+
+def _doc_token_counts(d):
+    """和旧 BM25 完全同口径的单文档词频：单字按字符计数、双字按非重叠子串计数。
+
+    旧实现在打分时对每个词项调用 d.count(t)：单字计数与 Counter(d) 相同；双字
+    除 c+c 外不会自重叠，普通 dict 统计相邻二元组即可；c+c 的非重叠次数等于每个
+    c 连续段长度 // 2，须在统计后单独改正（例如 aaa 的 aa 是 1，不是 2）。
+    """
+    if not d:
+        return {}
+    counts = {t: int(c) for t, c in Counter(d).items()}
+    if len(d) < 2:
+        return counts
+    big = {}
+    prev = d[0]
+    for ch in d[1:]:
+        bg = prev + ch
+        big[bg] = big.get(bg, 0) + 1
+        prev = ch
+    fixes = {}
+    i, n = 0, len(d)
+    while i < n:
+        j = i + 1
+        while j < n and d[j] == d[i]:
+            j += 1
+        if j - i >= 2:
+            key = d[i] + d[i]
+            fixes[key] = fixes.get(key, 0) + (j - i) // 2
+        i = j
+    for key, val in fixes.items():
+        big[key] = val
+    counts.update(big)
+    return counts
+
+
+def _manifest_mtimes(manifest):
+    """(src, rel) -> mtime_ns。旧版只按 rel 建表，不同源同相对路径会互相覆盖。"""
+    out = {}
+    for entry in (manifest or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        src, rel, ns = entry.get("src"), entry.get("rel"), entry.get("mtime_ns")
+        if src is not None and rel and ns:
+            try:
+                out[(str(src), str(rel))] = int(ns)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+class SparseSnapshot:
+    """全索引只构建一次的只读 BM25 快照（紧凑倒排，不含每项 Python 对象）。
+
+    子集口径与旧实现一致：df/N/avgdl 都按本次允许源集合重算，不是全局打分后过滤。
+    """
+
+    def __init__(self, idx, manifest=None):
+        meta, vec, ch = idx["meta"], idx["vectors"], idx["ch"]
+        self.N = len(ch)
+        self.N_total = len(ch)
+        self.dl = np.fromiter((len(d) for d in ch), dtype=np.int32, count=self.N)
+        self.avgdl = float(self.dl.mean()) if self.N else 1.0
+        self.lower_texts = [((m.get("heading") or "") + " " + (m.get("text") or "")).lower()
+                            for m in meta]
+        # 显式并列键的二级顺序：(-score 之外) 按 rel/line/全局块号升序。
+        def _sec_key(i):
+            m = meta[i]
+            try:
+                line = int(m.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            return (str(m.get("rel") or ""), line, i)
+        self.secondary_order = np.asarray(sorted(range(self.N), key=_sec_key), dtype=np.int64)
+        src_map, src_ids = {}, np.empty(self.N, dtype=np.int32)
+        for i, m in enumerate(meta):
+            key = str(m.get("src") or "")
+            sid = src_map.get(key)
+            if sid is None:
+                sid = len(src_map)
+                src_map[key] = sid
+            src_ids[i] = sid
+        self.src_map = src_map
+        self.src_ids = src_ids
+        self.mtimes = _manifest_mtimes(manifest)
+
+        # 第一遍：词项 -> id，同时统计文档频率；词表仅为构建期临时使用。
+        terms, dfs = {}, []
+        for d in ch:
+            cnt = _doc_token_counts(d)
+            for t in cnt:
+                tid = terms.get(t)
+                if tid is None:
+                    tid = len(dfs)
+                    terms[t] = tid
+                    dfs.append(0)
+                dfs[tid] += 1
+        v = len(dfs)
+        offsets = np.zeros(v + 1, dtype=np.int64)
+        if v:
+            np.cumsum(np.asarray(dfs, dtype=np.int64), out=offsets[1:])
+        total = int(offsets[-1])
+        doc_ids = np.empty(total, dtype=np.uint32)
+        tfs = np.empty(total, dtype=np.uint32)
+        write = offsets[:-1].copy() if v else np.zeros(0, dtype=np.int64)
+        # 第二遍：按倒排偏移回填 (doc_id, tf)，扁平数组无逐项对象开销。
+        for i, d in enumerate(ch):
+            cnt = _doc_token_counts(d)
+            for t, c in cnt.items():
+                tid = terms[t]
+                pos = int(write[tid])
+                doc_ids[pos] = i
+                tfs[pos] = c
+                write[tid] = pos + 1
+        self.terms = terms
+        self.offsets = offsets
+        self.doc_ids = doc_ids
+        self.tfs = tfs
+
+    def mask_for(self, allow):
+        """allow 为空/None = 不限制来源（返回 None）；未知来源返回全 False。"""
+        if not allow:
+            return None
+        ids = sorted({self.src_map[s] for s in allow if s in self.src_map})
+        if not ids:
+            return np.zeros(self.N, dtype=bool)
+        return np.isin(self.src_ids, np.asarray(ids, dtype=np.int32))
+
+    def scores_for(self, query, mask=None):
+        """返回全局长度 float32 分数数组（不允许的块保持 0），与旧 BM25 同公式。"""
+        sc = np.zeros(self.N, dtype=np.float32)
+        q = _norm(query)
+        if not q or not self.N:
+            return sc
+        if mask is not None:
+            n_scope = int(mask.sum())
+            if n_scope <= 0:
+                return sc
+            avgdl = float(self.dl[mask].mean())
+        else:
+            n_scope = self.N
+            avgdl = self.avgdl
+        if avgdl <= 0:
+            avgdl = 1.0
+        k1, b = 1.5, 0.75
+        for t in sorted(set(_qtokens(q))):
+            tid = self.terms.get(t)
+            if tid is None:
+                continue
+            s, e = int(self.offsets[tid]), int(self.offsets[tid + 1])
+            docs = self.doc_ids[s:e]
+            tf = self.tfs[s:e]
+            if mask is not None:
+                keep = mask[docs]
+                if not keep.any():
+                    continue
+                docs = docs[keep]
+                tf = tf[keep]
+            df = int(docs.size)
+            idf = math.log(1 + (n_scope - df + 0.5) / (df + 0.5))
+            c = tf.astype(np.float32)
+            dl = self.dl[docs].astype(np.float32)
+            contrib = (idf * c * (k1 + 1) /
+                       (c + k1 * (1 - b + b * dl / avgdl))).astype(np.float32)
+            sc[docs] += contrib
         return sc
 
 
@@ -3729,7 +3917,40 @@ def _hit_kind(m):
     return "body"
 
 
-def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=False, idx=None):
+def _rrf_det(scores, secondary_positions, rrf_k=60):
+    """固定并列键的 RRF：先按 (-score, rel, line, 全局块号) 稳定排序，再分配 1..N 名次。
+
+    secondary_positions 是「允许顺序里按二级键排好的位置」。旧实现用非稳定 argsort，
+    并列项顺序不定；这里只固定同分时的先后，不改变 RRF 公式和零分也占位的语义。
+    """
+    n = len(scores)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    sec = secondary_positions
+    order = np.argsort(-scores[sec], kind="stable")
+    picked = sec[order]
+    ranks = np.arange(1, n + 1, dtype=np.float32)
+    out = np.empty(n, dtype=np.float32)
+    out[picked] = 1.0 / (float(rrf_k) + ranks)
+    return out
+
+
+def _empty_search_info(state, build_ms):
+    """无允许块时的完整 info 形状（数值字段全部保留，不让旧断言吃到缺键）。"""
+    return {"ms": 0, "ms_retrieve": 0, "ms_rerank": 0, "ms_rerank_service": 0,
+            "reranked": False, "ms_snapshot_build": int(build_ms), "snapshot_cache": state,
+            "ms_sparse_score": 0, "ms_embed_query": 0, "ms_embed_queue_infer": None,
+            "ms_dense_score": 0, "ms_fusion": 0}
+
+
+def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=False, idx=None,
+           snapshot=None, in_service=False):
+    """混合检索。
+
+    snapshot=None：用传进来的 idx 现建一次快照（CLI 单次调用路径）；snapshot=False：强制走
+    旧 BM25 回退（服务构建失败时用）；传 SparseSnapshot：使用常驻服务缓存的只读快照。
+    in_service=True 时跳过 ensure_service 的自连 HTTP（服务自己就是 embedding 提供方）。
+    """
     cfg_s = cfg["search"]
     k = int(k or cfg_s.get("k", 5))
     if use_rerank is None:
@@ -3737,32 +3958,107 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
     if idx is None:
         idx = load_index(cfg)
     meta, vec, ch = idx["meta"], idx["vectors"], idx["ch"]
+    n_total = len(meta)
+
+    # 快照可用性 / 本地构建。服务路径把构建放在缓存层并传 snapshot，这里只测本地构建。
+    ms_snapshot_build = 0.0
+    if snapshot is None:
+        t_snap = time.perf_counter()
+        try:
+            manifest = _load_json(paths(cfg)["manifest"], {})
+            snapshot = SparseSnapshot(idx, manifest)
+            snapshot_state = "miss"
+        except Exception:
+            snapshot = None
+            snapshot_state = "fallback"
+        ms_snapshot_build = (time.perf_counter() - t_snap) * 1000.0
+    elif snapshot is False:
+        snapshot = None
+        snapshot_state = "fallback"
+    else:
+        snapshot_state = "hit"
+
     allow = set(x for x in ([src] if src else []) + list(srcs or []) if x)
-    ok_src = [i for i, m in enumerate(meta) if (not allow or m["src"] in allow)]
-    if not ok_src:
-        return [], {"ms": 0}
+
+    mask = None
+    if snapshot is not None:
+        mask = snapshot.mask_for(allow) if allow else None
+        if mask is None:
+            ok_idx = np.arange(snapshot.N, dtype=np.int64)
+            secondary_positions = snapshot.secondary_order
+            has_filter = False
+        else:
+            ok_idx = np.flatnonzero(mask).astype(np.int64)
+            has_filter = True
+            if ok_idx.size:
+                pos = np.full(snapshot.N, -1, dtype=np.int64)
+                pos[ok_idx] = np.arange(ok_idx.size, dtype=np.int64)
+                secondary_positions = pos[snapshot.secondary_order[mask[snapshot.secondary_order]]]
+            else:
+                secondary_positions = np.zeros(0, dtype=np.int64)
+    else:
+        src_list = [i for i, m in enumerate(meta) if (not allow or m["src"] in allow)]
+        ok_idx = np.asarray(src_list, dtype=np.int64)
+        has_filter = bool(allow)
+        if ok_idx.size:
+            def _fb_key(pos):
+                m = meta[int(ok_idx[pos])]
+                try:
+                    line = int(m.get("line") or 0)
+                except (TypeError, ValueError):
+                    line = 0
+                return (str(m.get("rel") or ""), line, int(ok_idx[pos]))
+            secondary_positions = np.asarray(sorted(range(len(ok_idx)), key=_fb_key), dtype=np.int64)
+        else:
+            secondary_positions = np.zeros(0, dtype=np.int64)
+
+    if len(ok_idx) == 0:
+        return [], _empty_search_info(snapshot_state, ms_snapshot_build)
 
     t0 = time.time()
-    ensure_service(cfg, verbose=verbose)
+    if not in_service:
+        ensure_service(cfg, verbose=verbose)
 
-    # 1) 稀疏
-    bm = BM25([ch[i] for i in ok_src]).scores(query)
-    # 2) 稠密
-    qv = embed_texts(cfg, [query], kind="query", verbose=False)[0]
-    de = (vec[ok_src] @ qv).astype(np.float32)
-    # 3) RRF
-    fused = _rrf(bm, cfg_s.get("rrf_k", 60)) + _rrf(de, cfg_s.get("rrf_k", 60))
-    # 3.5) 标识符加成：查询里出现的符号名如果字面命中块内容（含 heading），抬一点分。
-    #      量纲对齐 RRF（rank-1 的一路 ≈ 1/(rrf_k+1)），ident_boost=1.0 等于"命中一个符号 ≈ 某一路排第一"。
+    # 1) 稀疏：快照只遍历查询词倒排；回退路径沿用固定词项顺序的旧 BM25。
+    t_sp = time.perf_counter()
+    if snapshot is not None:
+        full_scores = snapshot.scores_for(query, mask)
+        bm = full_scores[ok_idx] if has_filter else full_scores
+    else:
+        subset = [ch[int(i)] for i in ok_idx]
+        bm = BM25(subset).scores(query)
+    ms_sparse = (time.perf_counter() - t_sp) * 1000.0
+
+    # 2) 稠密：无过滤不再复制整张向量矩阵；有过滤只取允许行的子矩阵。
+    embed_detail = {}
+    t_emb = time.perf_counter()
+    qv = embed_texts(cfg, [query], kind="query", verbose=False, detail=embed_detail)[0]
+    ms_embed = (time.perf_counter() - t_emb) * 1000.0
+    t_dense = time.perf_counter()
+    if not has_filter:
+        de = (vec @ qv).astype(np.float32)
+    else:
+        de = (vec[ok_idx] @ qv).astype(np.float32)
+    ms_dense = (time.perf_counter() - t_dense) * 1000.0
+
+    # 3) 固定词项顺序 + 显式并列键的 RRF 融合、标识符加成、候选截断与去重。
+    t_fus = time.perf_counter()
+    rrf_k = cfg_s.get("rrf_k", 60)
+    fused = _rrf_det(bm, secondary_positions, rrf_k) + _rrf_det(de, secondary_positions, rrf_k)
+
     ident_boost = float(cfg_s.get("ident_boost", 1.5) or 0)
     if ident_boost > 0:
         idents = _query_idents(query)
         if idents:
-            unit = 1.0 / (float(cfg_s.get("rrf_k", 60)) + 1.0)
-            add = np.zeros(len(ok_src), dtype=np.float32)
-            for n, i in enumerate(ok_src):
-                m = meta[i]
-                blob = ((m.get("heading") or "") + " " + m.get("text", "")).lower()
+            unit = 1.0 / (float(rrf_k) + 1.0)
+            add = np.zeros(len(ok_idx), dtype=np.float32)
+            pre_low = snapshot.lower_texts if snapshot is not None else None
+            for n, gi in enumerate(ok_idx):
+                if pre_low is not None:
+                    blob = pre_low[int(gi)]
+                else:
+                    m = meta[int(gi)]
+                    blob = ((m.get("heading") or "") + " " + m.get("text", "")).lower()
                 hits_n = 0
                 for tok in idents:
                     if tok in blob:
@@ -3770,27 +4066,28 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
                 if hits_n:
                     add[n] = ident_boost * unit * min(hits_n, 3)
             fused = fused + add
-    # dedupe by (rel, line)：长块细切后同一可能命中多块，只保留得分最高的一块，
-    # 否则 k 条结果会全是同一条目的碎片。
-    full = np.argsort(-fused)
+
+    # dedupe by (rel, line)：长块细切后同一可能命中多块，只保留得分最高（并列时最靠前）的一块。
+    order = secondary_positions[np.argsort(-fused[secondary_positions], kind="stable")]
     seen_key = set()
     picked = []
     want = int(cfg_s.get("candidates", 30))
-    for j in full:
-        m = meta[ok_src[j]]
+    for j in order:
+        i = int(ok_idx[int(j)])
+        m = meta[i]
         key = (m["rel"], m["line"])
         if key in seen_key:
             continue
         seen_key.add(key)
-        picked.append(j)
+        picked.append(int(j))
         if len(picked) >= want:
             break
-    order = np.array(picked, dtype=np.int64)
     t_retrieve = time.time() - t0
+    ms_fusion = (time.perf_counter() - t_fus) * 1000.0
 
     cands = []
-    for r, j in enumerate(order):
-        i = ok_src[j]
+    for r, j in enumerate(picked):
+        i = int(ok_idx[j])
         m = meta[i]
         kind = _hit_kind(m)
         cands.append({"i": i, "rrf": float(fused[j]), "bm25": float(bm[j]), "cos": float(de[j]),
@@ -3813,31 +4110,25 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
             scores, ms_rr = rerank(cfg, query, docs)
             for c, s in zip(top, scores):
                 c["rerank"] = float(s)
-            top.sort(key=lambda x: -x["rerank"])
+            top.sort(key=lambda x: (-x["rerank"], x["rel"], x["line"], x["i"]))
             cands = top + cands[len(top):]
             t_rerank = (time.time() - t0) - t_retrieve
         except Exception as e:
             if verbose:
                 print("[vec] 重排不可用，退回 RRF：%s" % e)
 
-    # 每条命中带一个日期：优先用正文里的日期（decisions.md 每条都以 - YYYY-MM-DD 开头），
-    # 否则用文件 mtime。模型看到「这条写于 3 个月前」才会去想它是不是已经过时了。
-    mtimes = {}
-    try:
-        man = _load_json(paths(cfg)["manifest"], {})
-        for entry in (man or {}).values():
-            rel = entry.get("rel")
-            if rel and entry.get("mtime_ns"):
-                mtimes[rel] = int(entry["mtime_ns"])
-    except Exception:
-        mtimes = {}
+    # 每条命中带日期：优先正文日期，否则文件 mtime（按 (src, rel) 查快照/回退表，避免异源同名覆盖）。
+    if snapshot is not None:
+        mtimes = snapshot.mtimes
+    else:
+        mtimes = _manifest_mtimes(_load_json(paths(cfg)["manifest"], {}))
 
-    def _date_of(rel, text):
+    def _date_of(src_name, rel, text):
         for mt in _DATE_RE.finditer(text or ""):
             year, month, day = int(mt.group(1)), int(mt.group(2)), int(mt.group(3))
             if 2000 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31:
                 return "%04d-%02d-%02d" % (year, month, day)
-        ns = mtimes.get(rel)
+        ns = mtimes.get((str(src_name), str(rel)))
         if ns:
             try:
                 return time.strftime("%Y-%m-%d", time.localtime(ns / 1e9))
@@ -3853,14 +4144,21 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
             "src": c["src"], "path": c["rel"], "file": c["rel"], "line": c["line"],
             "heading": c["heading"], "snippet": snippet(c["text"], int(cfg_s.get("max_snippet", 260))),
             "cos": round(c["cos"], 3), "bm25": round(c["bm25"], 2),
-            "date": _date_of(c["rel"], c["text"]),
+            "date": _date_of(c["src"], c["rel"], c["text"]),
             "kind": c["kind"],
             "abs": c["abs"], "source_mode": c["source_mode"], "card_files": c["card_files"],
         })
-    return hits, {"ms": int((time.time() - t0) * 1000), "ms_retrieve": int(t_retrieve * 1000),
-                  "ms_rerank": int(t_rerank * 1000), "ms_rerank_service": ms_rr,
-                  "reranked": bool(t_rerank)}
-
+    info = {"ms": int((time.time() - t0) * 1000), "ms_retrieve": int(t_retrieve * 1000),
+            "ms_rerank": int(t_rerank * 1000), "ms_rerank_service": ms_rr,
+            "reranked": bool(t_rerank),
+            "ms_snapshot_build": int(round(ms_snapshot_build)),
+            "snapshot_cache": snapshot_state,
+            "ms_sparse_score": int(round(ms_sparse)),
+            "ms_embed_query": int(round(ms_embed)),
+            "ms_embed_queue_infer": embed_detail.get("queue_infer"),
+            "ms_dense_score": int(round(ms_dense)),
+            "ms_fusion": int(round(ms_fusion))}
+    return hits, info
 
 def format_hits(hits, meta=None):
     if not hits:

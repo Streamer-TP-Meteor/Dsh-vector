@@ -303,6 +303,8 @@ export function createRecall({ log = () => {}, searchImpl = engineSearch, readCo
           // 预算必须一起传下去：以前只给了 abort 信号，engine 那条 HTTP 请求仍按默认 60s 超时，
           // 半死的服务能把首步拖到一分钟（外部审计 HOST-03）。+500ms 让取消先于服务端超时生效。
           timeoutMs: timeoutMs + 500,
+          // 2 秒自动召回不派生 CLI：服务正在更新时快速失败给归档/否定文本，绝不冷启动慢进程。
+          allowCli: false,
         })
         const all = normalizeHits(raw?.hits)
         const bestCos = all.reduce((best, hit) => (Number.isFinite(hit.cos) && hit.cos > best ? hit.cos : best), 0)
@@ -367,5 +369,4 @@ export function createRecall({ log = () => {}, searchImpl = engineSearch, readCo
 
   return { stats, textFor, forget, invalidateAll, prepare, markRegistered, isRegistered, snapshot, cacheSize: () => cache.size }
 }
-
 

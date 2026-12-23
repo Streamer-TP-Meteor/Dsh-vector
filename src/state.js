@@ -193,6 +193,7 @@ export async function buildState({ version = '0.0.0', meta = null, supervisor = 
       lastMs: serviceStats?.last_ms ?? null,
       startedAt: iso(serviceStats?.started_at ?? serviceHealth?.started_at),
       health: serviceHealth || null,
+      snapshot: serviceStats?.snapshot ?? null,
     },
     index: {
       built: Boolean(indexStats),

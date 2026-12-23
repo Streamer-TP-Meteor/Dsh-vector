@@ -275,7 +275,14 @@ export async function httpJson(cfg, path, { method = 'GET', body, timeoutMs = 25
     } catch {
       data = null
     }
-    if (!response.ok) throw new Error(`向量服务 HTTP ${response.status}${data?.error ? `: ${data.error}` : ''}`)
+    if (!response.ok) {
+      const err = new Error(`向量服务 HTTP ${response.status}${data?.error ? `: ${data.error}` : ''}`)
+      // 调用方据此区分「索引正在更新」的可重试 503 与普通故障；不改错误消息前缀，旧断言仍兼容。
+      err.status = response.status
+      err.code = data?.code || null
+      err.retryable = data?.retryable === true
+      throw err
+    }
     return data
   } finally {
     clearTimeout(timer)
@@ -464,15 +471,36 @@ async function resolveConfig(cfg) {
   return cfg || {}
 }
 
+function sleepWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('已取消'))
+      return
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, Math.max(0, ms))
+    const onAbort = () => {
+      cleanup()
+      reject(new Error('已取消'))
+    }
+    function cleanup() {
+      clearTimeout(timer)
+      if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort)
+    }
+    if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export async function search(cfg, { query, k, rerank, src, srcs, signal, timeoutMs = 60000, allowCli = true } = {}) {
   LAST_SEARCH_AT = Date.now()
   if (signal?.aborted) throw new Error('已取消')
   const conf = await resolveConfig(cfg)
-  // 优先走常驻服务的 /search：省掉每次约 250ms 的 python 启动开销（每回合向量检索都走这条路）。
-  // 服务没起来/接口异常时静默回退到 CLI，保证行为不变。
-  // timeoutMs / allowCli：工具调用路径给的是「有预算的检索」（几秒内必须有答案），
-  // 所以既能收紧 HTTP 超时，也能在服务不可用时直接失败，让上层降级到归档通道而不是等 CLI 冷启动。
+  // 优先走常驻服务的 /search：省掉每次约 250ms 的 python 启动开销（每回合召回都走这条路）。
+  // 服务没起来/接口异常时仅在 allowCli !== false 时回退 CLI；索引更新中的 503 绝不回退 CLI。
   const budgetMs = Math.max(500, Number(timeoutMs) || 60000)
+  const deadline = Date.now() + budgetMs
   // 排队预算给到总预算的六成：20 路突发在一档 4 并发下大约要 3.5–4 秒，
   // 只给 3 秒会让排在后面的请求白等一场再失败，降级成归档反而更难解释。
   const gateWaitMs = Math.min(10000, Math.max(800, budgetMs - 2000))
@@ -483,8 +511,41 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
     if (src) body.src = String(src)
     if (Array.isArray(srcs) && srcs.length) body.srcs = srcs.map(String)
     if (rerank === true || rerank === false) body.rerank = rerank
-    const data = await httpJson(conf, '/search', { method: 'POST', body, timeoutMs: budgetMs, signal })
-    // 服务端回显 query/k：对不上就说明这条请求没被正确执行，宁可回退 CLI 也不要返回错结果
+
+    let data = null
+    for (let attempt = 0; ; attempt += 1) {
+      const remain = deadline - Date.now()
+      if (remain <= 0) {
+        const timeoutErr = new Error('检索预算已用尽')
+        if (allowCli === false) timeoutErr.noCliFallback = true
+        throw timeoutErr
+      }
+      try {
+        data = await httpJson(conf, '/search', {
+          method: 'POST',
+          body,
+          timeoutMs: remain,
+          signal,
+        })
+        break
+      } catch (error) {
+        if (signal?.aborted) throw new Error('已取消')
+        // 索引正处于原子替换窗口：只在剩余预算内做至多 2 次短退避，绝不派生慢 CLI。
+        if (error?.status === 503 && error?.code === 'index_updating') {
+          const retryDelay = attempt === 0 ? 150 : 300
+          if (attempt >= 2 || deadline - Date.now() <= retryDelay) {
+            const busy = new Error('向量服务索引更新中，检索预算已用尽（' + (error?.message || error) + '）')
+            busy.noCliFallback = true
+            throw busy
+          }
+          await sleepWithSignal(retryDelay, signal)
+          continue
+        }
+        throw error
+      }
+    }
+
+    // 服务端回显 query/k：对不上说明这条请求没被正确执行，宁可回退 CLI 也不返回错结果。
     const echoed = data && typeof data.query === 'string' ? data.query === String(query ?? '') : true
     if (data && Array.isArray(data.hits) && echoed) {
       if (process.env.VM_DEBUG) console.error('[engine.search] 服务端', serviceUrl(conf), 'k=', k, 'hits=', data.hits.length, 'first=', data.hits[0]?.path, 'srvMs=', data.info?.ms)
@@ -493,13 +554,16 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
       recordAutoHits(conf, data.hits)
       return data
     }
+    const bad = new Error('向量服务返回的检索结果格式或 query 回显不一致')
+    if (allowCli === false) throw bad
   } catch (error) {
-    if (process.env.VM_DEBUG) console.error('[engine.search] 服务端检索失败，回退 CLI：', error?.message || error)
-    // 调用方主动取消（超时/取消）不算「服务不可用」，别把已取消伪装成一次降级
     if (signal?.aborted) throw new Error('已取消')
+    // 索引更新重试耗尽：即使 allowCli 默认 true 也不得回退慢 CLI，直接交给调用方降级。
+    if (error?.noCliFallback) throw error
     if (allowCli === false) {
-      throw new Error(`向量服务不可用（${error?.message || error}）`)
+      throw new Error('向量服务不可用（' + (error?.message || error) + '）')
     }
+    if (process.env.VM_DEBUG) console.error('[engine.search] 服务端检索失败，回退 CLI：', error?.message || error)
   } finally {
     releaseGate()
   }
@@ -514,12 +578,13 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
   // CLI 回退路径同样要有预算：给 240s 的旧值会让「几秒内必须有答案」的调用白等 4 分钟。
   const cliTimeoutMs = Math.max(5000, Math.min(240000, Number(timeoutMs) * 2 || 240000))
   const { code, stdout, stderr } = await runCli(conf, args, { timeoutMs: cliTimeoutMs, signal })
-  if (code !== 0) throw new Error(`检索失败（exit ${code}）：${(stderr || stdout).slice(-400)}`)
+  if (code !== 0) throw new Error('检索失败（exit ' + code + '）：' + (stderr || stdout).slice(-400))
   const parsed = parseJsonOutput(stdout, '检索')
   // S3a 使用痕迹：CLI 回退路径同样只记自动命中，不升温。
   recordAutoHits(conf, parsed?.hits)
   return parsed
 }
+
 
 /** 索引超时的默认值（秒）：与旧版写死的 1800000ms 一致。 */
 export const DEFAULT_INDEX_TIMEOUT_SEC = 1800

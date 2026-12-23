@@ -968,25 +968,272 @@ def _proc_alive(pid):
         return False
 
 
-_index_cache = {"sig": None, "idx": None}
+class IndexUpdating(RuntimeError):
+    """索引正处于原子替换窗口或快照正在构建：给客户端可重试的 503。"""
+    def __init__(self, message="索引正在更新，请重试"):
+        super().__init__(message)
+        self.code = "index_updating"
+        self.retryable = True
 
 
-def _cached_index(vs, cfg):
-    """常驻进程里缓存索引（vectors.npy 5MB 级），索引文件变了才重读。"""
+# 检索快照缓存：四个索引文件共同组成代际签名。加锁只保护下面的状态与通知；
+# 构建快照、加载数组、查询向量推理、稠密/稀疏打分一律不持锁。
+_SNAPSHOT_FILES = ("vectors", "meta", "tokens", "manifest")
+_SNAPSHOT_BUILD_ATTEMPTS = 3
+_snapshot_cond = threading.Condition(threading.Lock())
+_snapshot = {"sig": None, "snap": None, "idx": None, "idx_sig": None,
+             "building": None, "build_started": 0.0}
+_snapshot_fail = {"sig": None, "count": 0, "until": 0.0,
+                  "last_error_type": None, "last_error_at": None}
+_snapshot_stats = {"build_count": 0, "fallback_count": 0, "hit_count": 0, "miss_count": 0,
+                   "last_build_ms": 0, "last_total_ms": 0, "last_timings": None,
+                   "last_cache": None, "last_error_type": None, "last_error_at": None}
+_fallback_sem = threading.Semaphore(2)
+
+
+def _snap_win_sec(cfg, key, default):
     try:
-        p = vs.paths(cfg)
-        st = os.stat(p["vectors"])
-        sig = (st.st_mtime_ns, st.st_size)
+        val = ((cfg or {}).get("service") or {}).get(key)
+        return max(0.0, float(default if val is None else val))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _index_sig(vs, cfg):
+    """四文件 (mtime_ns, size) 共同签名；manifest 也必须在内（日期来自它）。"""
+    p = vs.paths(cfg)
+    out = []
+    for key in _SNAPSHOT_FILES:
+        st = os.stat(p[key])
+        out.append((int(st.st_mtime_ns), int(st.st_size)))
+    return tuple(out)
+
+
+def _safe_index_sig(vs, cfg):
+    try:
+        return _index_sig(vs, cfg)
     except Exception:
         return None
-    if _index_cache["sig"] != sig:
+
+
+def _snapshot_public_stats():
+    with _snapshot_cond:
+        st = dict(_snapshot_stats)
+        st["last_timings"] = dict(st["last_timings"]) if st.get("last_timings") else None
+        st["supported"] = True
+        if _snapshot.get("building") is not None:
+            st["state"] = "building"
+        elif _snapshot_fail.get("last_error_type"):
+            # 新一代代际失败时旧快照不可再用：先报 fallback/error，不能因手里还攥着上一代而显示 ready。
+            st["state"] = "fallback" if time.monotonic() < _snapshot_fail["until"] else "error"
+        elif _snapshot.get("snap") is not None:
+            st["state"] = "ready"
+        else:
+            st["state"] = "empty"
+        return st
+
+
+def _record_search_info(info, total_ms):
+    keys = ("ms_snapshot_build", "ms_sparse_score", "ms_embed_query",
+            "ms_embed_queue_infer", "ms_dense_score", "ms_fusion")
+    timings = {k: info.get(k) for k in keys}
+    with _snapshot_cond:
+        _snapshot_stats["last_total_ms"] = int(total_ms)
+        _snapshot_stats["last_timings"] = timings
+        _snapshot_stats["last_cache"] = info.get("snapshot_cache")
+
+
+def _mark_snapshot_failed(cfg, base_sig, exc, idx=None, idx_valid=False):
+    now_mono = time.monotonic()
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _snapshot_cond:
+        same = _snapshot_fail.get("sig") == base_sig
+        count = (int(_snapshot_fail.get("count") or 0) + 1) if same else 1
+        base = _snap_win_sec(cfg, "snapshot_retry_cooldown_sec", 30.0)
+        cooldown = min(300.0, base * (2 ** max(0, count - 1))) if base > 0 else 0.0
+        _snapshot_fail.update(sig=base_sig, count=count, until=now_mono + cooldown,
+                              last_error_type=type(exc).__name__, last_error_at=now_iso)
+        _snapshot_stats["last_error_type"] = type(exc).__name__
+        _snapshot_stats["last_error_at"] = now_iso
+        # 失败代际绝不保留旧快照引用；在途读者早已各自持有局部引用，不受影响。
+        if idx_valid and idx is not None:
+            _snapshot.update(idx=idx, idx_sig=base_sig, snap=None, sig=None)
+        else:
+            _snapshot.update(idx=None, idx_sig=None, snap=None, sig=None)
+        _snapshot["building"] = None
+        _snapshot_cond.notify_all()
+
+
+def _acquire_fallback(idx, build_ms, deadline):
+    if idx is None:
+        raise IndexUpdating("检索快照不可用，请稍后重试")
+    remain = max(0.05, deadline - time.monotonic())
+    if not _fallback_sem.acquire(timeout=remain):
+        raise IndexUpdating("检索回退通道繁忙，请重试")
+    with _snapshot_cond:
+        _snapshot_stats["fallback_count"] += 1
+    return {"snapshot": False, "idx": idx, "state": "fallback",
+            "build_ms": float(build_ms or 0.0), "fallback_acquired": True}
+
+
+def _build_snapshot(vs, cfg, claimed_sig):
+    """单飞持有者调用：S0→加载→S1→读 manifest/构建→S2，全部相等才发布。
+
+    成功发布返回 state=miss；构建抛异常（含 MemoryError）且 idx 已通过校验时，
+    记录该代际失败并返回 fallback（调用方仍会用同一份已验证数组跑旧 BM25）。
+    写入中/混代（S 不相等）重试 3 次仍失败则抛 IndexUpdating，不发布半成品。
+    """
+    t_build = time.perf_counter()
+    base_sig = claimed_sig
+    idx = None
+    idx_valid = False
+    last_exc = None
+
+    def _give_up_building():
+        with _snapshot_cond:
+            _snapshot["building"] = None
+            _snapshot_cond.notify_all()
+
+    for _attempt in range(_SNAPSHOT_BUILD_ATTEMPTS):
+        cur0 = _safe_index_sig(vs, cfg)
+        if cur0 is None:
+            _give_up_building()
+            raise IndexUpdating("索引文件不完整或正在写入，请重试")
+        if cur0 != base_sig:
+            base_sig = cur0
+        idx = None
+        idx_valid = False
         try:
-            idx = vs.load_index(cfg)
-        except Exception:
-            return None
-        _index_cache["idx"] = idx
-        _index_cache["sig"] = sig
-    return _index_cache["idx"]
+            try:
+                idx = vs.load_index(cfg, serving=True)
+            except TypeError:
+                # 兼容只实现 load_index(cfg) 的测试替身/旧实现。
+                idx = vs.load_index(cfg)
+            s1 = _safe_index_sig(vs, cfg)
+            if s1 != base_sig:
+                last_exc = "load_changed"
+                time.sleep(0.08)
+                continue
+            idx_valid = True
+            p = vs.paths(cfg)
+            with open(p["manifest"], encoding="utf-8") as f:
+                manifest = json.load(f)
+            s1b = _safe_index_sig(vs, cfg)
+            if s1b != base_sig:
+                last_exc = "manifest_changed"
+                time.sleep(0.08)
+                continue
+            snap = vs.SparseSnapshot(idx, manifest)
+            s2 = _safe_index_sig(vs, cfg)
+            if s2 != base_sig:
+                last_exc = "build_changed"
+                time.sleep(0.08)
+                continue
+            build_ms = (time.perf_counter() - t_build) * 1000.0
+            # 快照已成为主检索路径：原始 tokens 字符串表只供旧 BM25 使用，发布后即释放。
+            # 保留 meta/vectors 供稠密检索与命中组装；若下一代构建失败，_build_snapshot
+            # 会重新 load_index 并用完整的已验证 idx 走回退（不会拿这里缺 ch 的 idx）。
+            try:
+                idx["ch"] = None
+                # emb（索引时用于生成向量的原文）和 hash 只在构建/增量索引时用，常驻检索
+                # 已由 vectors + 快照接管；保留它们会白占数十 MB 工作集。
+                for _m in idx.get("meta") or ():
+                    if isinstance(_m, dict):
+                        _m.pop("emb", None)
+                        _m.pop("hash", None)
+            except Exception:
+                pass
+            with _snapshot_cond:
+                _snapshot.update(sig=base_sig, snap=snap, idx=idx, idx_sig=base_sig, building=None)
+                # 构建恢复：无论是否同一代际，失败计数与冷却都清零。
+                _snapshot_fail.update(sig=base_sig, count=0, until=0.0,
+                                      last_error_type=None, last_error_at=None)
+                _snapshot_stats["build_count"] += 1
+                _snapshot_stats["miss_count"] += 1
+                _snapshot_stats["last_build_ms"] = int(round(build_ms))
+                _snapshot_cond.notify_all()
+            return {"snapshot": snap, "idx": idx, "state": "miss",
+                    "build_ms": build_ms, "fallback_acquired": False}
+        except Exception as exc:
+            cur_after = _safe_index_sig(vs, cfg)
+            if cur_after is not None and cur_after != base_sig:
+                # 读到一半索引换代：丢弃本次半成品，按新代际重试（仍不发布任何旧/混合数据）。
+                base_sig = cur_after
+                last_exc = exc
+                time.sleep(0.08)
+                continue
+            # 同一代际下构建失败：有已验证 idx 时进入回退并清理半成品；否则让 handler 按 500 处理。
+            build_ms = (time.perf_counter() - t_build) * 1000.0
+            _mark_snapshot_failed(cfg, base_sig, exc, idx=idx, idx_valid=idx_valid)
+            if idx_valid and idx is not None:
+                return {"snapshot": False, "idx": idx, "state": "fallback",
+                        "build_ms": build_ms, "fallback_acquired": False}
+            raise
+
+    _give_up_building()
+    raise IndexUpdating("索引文件在写入或代际不一致（重试 3 次仍失败），请重试")
+
+
+def _snapshot_lookup(vs, cfg):
+    """取当前代际的只读快照；必要时单飞构建/回退旧 BM25。返回带 release 标记的结果。"""
+    deadline = time.monotonic() + max(0.1, _snap_win_sec(cfg, "snapshot_wait_sec", 45.0))
+    while True:
+        try:
+            s0 = _index_sig(vs, cfg)
+        except OSError:
+            # 索引写入者正在逐个原子替换四个文件：暂时缺文件是「更新中」，不是服务器内部错误。
+            raise IndexUpdating("索引文件正在更新，请稍后重试")
+        build = False
+        fb_idx = None
+        with _snapshot_cond:
+            now = time.monotonic()
+            if _snapshot.get("sig") == s0 and _snapshot.get("snap") is not None:
+                _snapshot_stats["hit_count"] += 1
+                return {"snapshot": _snapshot["snap"], "idx": _snapshot["idx"],
+                        "state": "hit", "build_ms": 0.0, "fallback_acquired": False}
+            if _snapshot.get("building") is not None:
+                remain = deadline - now
+                if remain <= 0:
+                    raise IndexUpdating("检索快照仍在构建，请重试")
+                _snapshot_cond.wait(min(remain, _WAIT_POLL))
+                continue
+            if _snapshot_fail.get("sig") == s0 and now < _snapshot_fail["until"]:
+                if _snapshot.get("idx") is not None and _snapshot.get("idx_sig") == s0:
+                    fb_idx = _snapshot["idx"]
+                else:
+                    # 同代际失败冷却：没有通过校验的数组可用，不能每个请求都重试昂贵/OOM 构建。
+                    raise IndexUpdating("检索快照构建失败，冷却中，请稍后重试")
+            else:
+                _snapshot["building"] = s0
+                _snapshot["build_started"] = now
+                # 换代构建时先释放全局旧快照引用（在途读者各有局部变量，照常读完）；
+                # 否则新旧两代同时驻留，反复切换时 RSS 峰值会翻倍。
+                _snapshot.update(snap=None, sig=None, idx=None, idx_sig=None)
+                build = True
+        if build:
+            res = _build_snapshot(vs, cfg, s0)
+            if res.get("state") == "fallback":
+                return _acquire_fallback(res.get("idx"), res.get("build_ms"), deadline)
+            return res
+        return _acquire_fallback(fb_idx, 0.0, deadline)
+
+
+def _warm_snapshot_worker(cfg):
+    """模型就绪后顺带预建当前索引快照；失败只记日志，不影响 /health 与模型就绪。"""
+    try:
+        wait_until = time.time() + float((cfg.get("service") or {}).get("start_timeout_sec") or 90)
+        while _state.get("embed") is None:
+            if time.time() > wait_until:
+                return
+            time.sleep(0.25)
+        res = _snapshot_lookup(_vindex(), cfg)
+        if res.get("fallback_acquired"):
+            _fallback_sem.release()
+        print("[vecserve] 检索快照预热完成 state=%s build_ms=%s"
+              % (res.get("state"), int(round(res.get("build_ms") or 0))), flush=True)
+    except Exception as e:
+        print("[vecserve] 检索快照预热失败（%s: %s）"
+              % (type(e).__name__, str(e)[:160]), flush=True)
 
 _vindex_mod = [None]
 
@@ -1258,6 +1505,7 @@ def make_handler(cfg, server_holder):
                             "active": _state.get("active") or 0, "index_leases": _lease_alive(),
                             "embed_splits": _state.get("embed_splits") or 0,
                             "embed_truncated": _state.get("embed_truncated") or 0,
+                            "snapshot": _snapshot_public_stats(),
                             # S-P1：与 /health 同名同义的实例身份字段（既有键名一个没动）
                             "service_pid": os.getpid(), "started_at": started_at_iso()})
             else:
@@ -1284,20 +1532,28 @@ def make_handler(cfg, server_holder):
                     _state["calls"] += 1; _state["last_ms"] = ms
                     self._send({"scores": s, "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
                 elif self.path.startswith("/search"):
-                    # 常驻进程内直接检索：省掉每次 spawn python 的约 250ms（每回合召回都走这条路）
+                    # 常驻进程内直接检索：快照缓存/单飞构建只在这里接线，打分与融合复用 vindex.search。
+                    t_req = time.perf_counter()
                     vs = _vindex()
                     srcs = body.get("srcs")
                     if isinstance(srcs, str):
                         srcs = [x for x in srcs.split(",") if x]
-                    res = vs.search(cfg, str(body.get("query") or ""),
-                                    k=body.get("k"),
-                                    use_rerank=body.get("rerank"),
-                                    src=body.get("src"),
-                                    srcs=srcs or None,
-                                    verbose=False,
-                                    idx=_cached_index(vs, cfg))
-                    ms = int((time.time() - t) * 1000)
-                    _state["calls"] += 1; _state["last_ms"] = ms
+                    look = None
+                    try:
+                        look = _snapshot_lookup(vs, cfg)
+                        res = vs.search(cfg, str(body.get("query") or ""),
+                                        k=body.get("k"),
+                                        use_rerank=body.get("rerank"),
+                                        src=body.get("src"),
+                                        srcs=srcs or None,
+                                        verbose=False,
+                                        idx=look["idx"], snapshot=look["snapshot"],
+                                        in_service=True)
+                    finally:
+                        if look is not None and look.get("fallback_acquired"):
+                            _fallback_sem.release()
+                    total_ms = int(round((time.perf_counter() - t_req) * 1000))
+                    _state["calls"] += 1; _state["last_ms"] = total_ms
                     # vindex.search 返回 (hits, info) 元组
                     if isinstance(res, tuple) and len(res) == 2:
                         hits, info = res[0], dict(res[1] or {})
@@ -1305,7 +1561,14 @@ def make_handler(cfg, server_holder):
                         hits, info = res.get("hits", []), dict(res.get("info") or {})
                     else:
                         hits, info = list(res or []), {}
-                    info.setdefault("ms", ms)
+                    # info.ms 保持旧含义（打分/融合/重排）；ms_server_total 才覆盖 handler 入口到响应组装，
+                    # 不把签名核对、快照查找与冷构建藏在计时盲区。
+                    info["snapshot_cache"] = look.get("state") if look else "fallback"
+                    info["ms_snapshot_build"] = (int(round(look.get("build_ms") or 0))
+                                                 if look and look.get("state") == "miss" else 0)
+                    info["ms_server_total"] = total_ms
+                    info.setdefault("ms", total_ms)
+                    _record_search_info(info, total_ms)
                     # 回显请求参数，调用方据此确认服务端真的用了这次 query/k（不一致就回退 CLI）
                     self._send({"hits": list(hits), "info": info,
                                 "query": str(body.get("query") or ""), "k": body.get("k")})
@@ -1337,6 +1600,8 @@ def make_handler(cfg, server_holder):
             except BodyTooLarge as e:
                 self.close_connection = True
                 self._send({"error": str(e)}, 413)
+            except IndexUpdating as e:
+                self._send({"error": str(e), "code": "index_updating", "retryable": True}, 503)
             except Exception as e:
                 self._send({"error": "%s: %s" % (type(e).__name__, e)}, 500)
 
@@ -1395,6 +1660,9 @@ def main():
     # 否则看门狗永远拿不到 srv，优雅关闭会退化成 os._exit。
     class _SingleInstanceHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = False
+        # socketserver 默认 listen backlog 只有 5；20 路裸 HTTP 同时握手时，Windows
+        # 会在 accept 队列溢出时直接重置连接（客户端只看到 fetch failed）。
+        request_queue_size = 256
 
     try:
         srv = _SingleInstanceHTTPServer((host, port), make_handler(cfg, holder))
@@ -1411,6 +1679,9 @@ def main():
     # torch 线程池因此只长在它身上）；健康检查在就绪前返回 embed:false。
     _submit(get_embed, cfg)
     threading.Thread(target=reclaim_loop, args=(cfg,), daemon=True).start()
+    if (cfg.get("service") or {}).get("prewarm", True) is not False:
+        threading.Thread(target=_warm_snapshot_worker, args=(cfg,),
+                         name="vec-snapshot-warm", daemon=True).start()
     try:
         srv.serve_forever()
     finally:
