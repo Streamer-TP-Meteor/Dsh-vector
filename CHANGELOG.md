@@ -10,17 +10,17 @@
 - **代数一致才发布**：四文件（vectors/meta/tokens/manifest）签名在加载前后三次核对；不一致自动重试，仍不一致返回 HTTP 503 `index_updating`，不发布半成品或混代结果。S2 才发现换代时，先释放旧快照、索引和 manifest 引用再重试，避免两份快照叠在内存中。
 - **失败有边界**：构建失败按代际冷却并允许最多 2 路旧 BM25 回退；请求侧等待默认收紧为 1 秒，不让自动召回在断连后还占着长等待线程。客户端对 503 只在预算内短退避（最多 2 次）；重试遇到超时或断连仍保持 `noCliFallback`，绝不误回退慢 CLI；普通非 503 服务异常保留原 CLI 兜底。
 - **兜底不倒退**：一次性 CLI 检索直接走旧 BM25，不再为一条查询重建整份稀疏快照。60009 块同数据隔离对照：3.1.0 原 CLI 5.76/6.72 秒，修复候选 6.02/6.76 秒（query embedding 用固定假向量、加载完整索引并实际跑旧 BM25），不再新增十几秒构建。
-- **预热不再假完成**：`/stats.snapshot.state` 只有内存快照签名与当前磁盘四文件签名一致才报 `ready`；仅改索引文件 mtime、尚未搜索时立即报 `stale`（文件替换窗口为 `updating`）。`warmSnapshot` 对 stale/updating/empty 至少间隔 2 秒补发 `/snapshot/warm`，building 时不重复 POST，stale 后必须看到 `build_count` 增长才判成功；fallback/error 冷却期不反复解除冷却。真实 57,646 块副本仅 touch manifest 后 `/stats` 为 stale/build_count=1，Node 预热 18.02 秒到 ready/build_count=2，紧接着首查 169 ms、5 条、`snapshot_cache="hit"`。
+- **预热不再假完成**：`/stats.snapshot.state` 只有内存快照签名与当前磁盘四文件签名一致才报 `ready`；仅改索引文件 mtime、尚未搜索时立即报 `stale`（文件替换窗口为 `updating`）。`warmSnapshot` 对 stale/updating/empty 至少间隔 2 秒补发 `/snapshot/warm`，building 时不重复 POST，stale 后必须看到 `build_count` 增长才判成功；fallback/error 冷却期不反复解除冷却。真实 57,646 块副本仅 touch manifest 后 `/stats` 为 stale/build_count=1，Node 预热 15.19 秒（`build_ms=14893`）到 ready/build_count=2，紧接着首查 149 ms、5 条、`snapshot_cache="hit"`。
 - **旧服务滚动升级兼容与状态工具修复**：新 JS 遇到 3.1 `/stats`（无 snapshot 字段）按 `embed` 就绪快速返回 `legacy:true`，路由/守护正常完成并记录兼容日志，不再空转 90 秒；显式重启服务后启用 3.2.0 快照。`vmemory_status` 在服务停止或旧服务时省略 `service.snapshot` 键（不再输出违反 schema 的 null），render 仍显示 n/a。
 - **快路径更低成本**：稠密打分无过滤直接矩阵乘，标识符命中预计算小写文本；服务内调用跳过自连 HTTP。`/stats` 与 `vmemory_status` 的 `service.snapshot` 提供构建、命中、耗时、回退与错误类型等诊断；设置页当前尚不逐项渲染这些计数，`/health` 原有字段不变。
-- **驻留内存如实披露（两套口径）**：服务加载时从源头跳过 `emb/hash` 大字段，快照发布后释放旧 BM25 的原始 tokens 表。最终代码真实 57,646 块同进程打点：模型就绪 1619.6 MB → `load_index` 完成 1946.2 MB → 快照构建完成 2124.5 MB → 预热完成 2114.5 MB → 10 条热查询预热后 2164.1 MB → 完整基准后 2182.4 MB、峰值 2280.3 MB、commit 3181.0 MB、`mem_reclaims=0`。3.1.0 同索引同模型同 10 条预热查询后稳态 RSS 2072.4 MB，3.2.0 同阶段 2164.1 MB，直接差 **+91.7 MB**。原字面「模型就绪→基准后」增量 +562.8 MB，**未过 ≤300 MB**；原索引加载后→基准后 +236.2 MB；预热就绪后→基准后 +67.9 MB。原索引加载成本（+326.6 MB）3.1.0 同样要付，单独列示，不当作新功能增量。
+- **驻留内存如实披露（两套口径）**：服务加载时从源头跳过 `emb/hash` 大字段，快照发布后释放旧 BM25 的原始 tokens 表。最终代码真实 57,646 块同进程打点：模型就绪 1619.4 MB → `load_index` 完成 1945.9 MB → 快照构建完成 2123.6 MB → 预热完成 2113.6 MB → 10 条热查询预热后 2162.1 MB → 完整基准后 2172.3 MB、峰值 2279.9 MB、commit 3172.5 MB、`mem_reclaims=0`。3.1.0 同索引同模型同 10 条预热查询后稳态 RSS 2068.4 MB，3.2.0 同阶段 2162.1 MB，直接差 **+93.7 MB**。原字面「模型就绪→基准后」增量 +552.9 MB，**未过 ≤300 MB**；原索引加载后→基准后 +226.4 MB；预热就绪后→基准后 +58.7 MB。原索引加载成本（+326.5 MB）3.1.0 同样要付，单独列示，不当作新功能增量。
 
 ## 质量与验证
 
 - 引擎等价性测试覆盖 61 查询 × 7 种范围，与旧 BM25 最大绝对误差 <1e-5、RRF 与全部命中字段一致；跨 `PYTHONHASHSEED` 输出字节稳定。
 - 第二轮新增 62 条确定性回归：B1 空闲端口真实 `vmemory_status.execute()` 不抛且按 schema 校验 0 违规；B2 stale/补发/冷却/真实隔离服务与等价增量换代；B3 legacy 客户端、守护与路由；家目录测试改用 `homedir()`。全量 28 套在正常环境与显式删除 `USERPROFILE` 环境均通过。
-- 最终代码真实模型隔离基准：顺序 30/30，全 30 条客户端 p50 149.24 ms / p95 199.56 ms；全局 23 条客户端 p50 157.53 ms / p95 199.56 ms，服务端 `info.ms_server_total` p50 156 ms / p95 198 ms。20 路裸 HTTP 20/20（最长 2630.57 ms），20 路 `engine.search`（`allowCli:false`）20/20（最长 2600.95 ms），CLI 派生 0；预热后首查 178 ms、5 条、cache=hit。
-- 60,009 块合成夹具最终代码复测：冷构建 18.38 s，峰值工作集 2301.6 MB（比自设 2300 MB 目标高 1.6 MB，如实披露；距 3000 MB 回收线约 698 MB），稳态 2193.6 MB，`mem_reclaims=0`，两路 20 并发均 20/20。可选 `rerank:true`、真实双路 BM25 回退峰值、两次重叠重建峰值仍未实测，不外推达标。
+- 最终代码真实模型隔离基准：冷构建 17.36 s（embed 就绪 10.92 s、快照就绪 28.47 s）；顺序 30/30，全 30 条客户端 p50 159.76 ms / p95 216.46 ms / max 218.19 ms；全局 23 条客户端 p50 170.15 ms / p95 216.46 ms，服务端 `info.ms_server_total` p50 168 ms / p95 215 ms。20 路裸 HTTP 20/20（p95 2682.04 ms，最长 2837.77 ms），20 路 `engine.search`（`allowCli:false`）20/20（p95 2663.83 ms，最长 2823.42 ms），CLI 派生 0；预热后首查 181.7 ms、5 条、cache=hit。
+- 60,009 块合成夹具最终代码复测：冷构建 19.04 s，峰值工作集 2301.2 MB（比自设 2300 MB 目标高 1.2 MB，如实披露；距 3000 MB 回收线约 699 MB），稳态 2192.4 MB，`mem_reclaims=0`，两路 20 并发均 20/20（裸 HTTP 最长 2699.69 ms，engine.search 最长 2552.54 ms，CLI 派生 0）。可选 `rerank:true`、真实双路 BM25 回退峰值、两次重叠重建峰值仍未实测，不外推达标。
 - 实测仅代表本机 57,646 块索引与 16 线程 CPU 环境；其他规模以本机 `/stats` 与 `vmemory_status` 为准。
 
 ## 3.1.0 — 2026-12-01
