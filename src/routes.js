@@ -10,7 +10,7 @@ import {
   updateConfig,
   writeConfig,
 } from './config.js'
-import { health, normalizeHits, search, startService, stopService } from './engine.js'
+import { health, normalizeHits, search, startService, stopService, warmSnapshot } from './engine.js'
 import { pushEvent } from './events.js'
 import { activeJob, cancelJob, getJob, publicJob, startJob, summariseJobs } from './jobs.js'
 import {
@@ -312,7 +312,11 @@ export function makeRoutes({
         runner: async ({ log: jobLog, signal }) => {
           const result = await startService(config, { signal, onLine: (line) => jobLog(line) })
           jobLog(`服务就绪：embed=${Boolean(result?.embed)} rerank=${Boolean(result?.rerank)}`)
-          return result
+          const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
+          const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs, signal })
+          if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+          jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
+          return { ...(result || {}), snapshot_ready: true, snapshot: ready.snapshot }
         },
       })
     }
@@ -326,7 +330,11 @@ export function makeRoutes({
           jobLog('重新加载模型…')
           const result = await startService(config, { signal, onLine: (line) => jobLog(line) })
           jobLog(`服务就绪：embed=${Boolean(result?.embed)} rerank=${Boolean(result?.rerank)}`)
-          return result
+          const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
+          const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs, signal })
+          if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+          jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
+          return { ...(result || {}), snapshot_ready: true, snapshot: ready.snapshot }
         },
       })
     }

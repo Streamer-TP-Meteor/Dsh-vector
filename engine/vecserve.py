@@ -989,6 +989,9 @@ _snapshot_stats = {"build_count": 0, "fallback_count": 0, "hit_count": 0, "miss_
                    "last_build_ms": 0, "last_total_ms": 0, "last_timings": None,
                    "last_cache": None, "last_error_type": None, "last_error_at": None}
 _fallback_sem = threading.Semaphore(2)
+# 请求侧等待构建/回退名额的上限。默认必须明显小于自动召回 1.5–2s 的预算：
+# 构建中的服务直接回 503 让调用方降级；冷启动首查由该请求自己持锁构建，不受此等待限制。
+_SNAPSHOT_WAIT_DEFAULT_SEC = 1.0
 
 
 def _snap_win_sec(cfg, key, default):
@@ -1088,6 +1091,10 @@ def _build_snapshot(vs, cfg, claimed_sig):
     idx = None
     idx_valid = False
     last_exc = None
+    # 每次尝试的中间产物都显式置空；尤其 S2 才发现换代时，旧 snap 不能随局部变量
+    # 拖进下一轮构建，否则新快照与上一张快照叠加，工作集峰值会无谓翻倍。
+    snap = None
+    manifest = None
 
     def _give_up_building():
         with _snapshot_cond:
@@ -1103,6 +1110,8 @@ def _build_snapshot(vs, cfg, claimed_sig):
             base_sig = cur0
         idx = None
         idx_valid = False
+        snap = None
+        manifest = None
         try:
             try:
                 idx = vs.load_index(cfg, serving=True)
@@ -1112,6 +1121,8 @@ def _build_snapshot(vs, cfg, claimed_sig):
             s1 = _safe_index_sig(vs, cfg)
             if s1 != base_sig:
                 last_exc = "load_changed"
+                idx = None
+                idx_valid = False
                 time.sleep(0.08)
                 continue
             idx_valid = True
@@ -1121,12 +1132,19 @@ def _build_snapshot(vs, cfg, claimed_sig):
             s1b = _safe_index_sig(vs, cfg)
             if s1b != base_sig:
                 last_exc = "manifest_changed"
+                idx = None
+                idx_valid = False
+                manifest = None
                 time.sleep(0.08)
                 continue
             snap = vs.SparseSnapshot(idx, manifest)
             s2 = _safe_index_sig(vs, cfg)
             if s2 != base_sig:
                 last_exc = "build_changed"
+                snap = None
+                idx = None
+                idx_valid = False
+                manifest = None
                 time.sleep(0.08)
                 continue
             build_ms = (time.perf_counter() - t_build) * 1000.0
@@ -1160,6 +1178,10 @@ def _build_snapshot(vs, cfg, claimed_sig):
                 # 读到一半索引换代：丢弃本次半成品，按新代际重试（仍不发布任何旧/混合数据）。
                 base_sig = cur_after
                 last_exc = exc
+                snap = None
+                idx = None
+                idx_valid = False
+                manifest = None
                 time.sleep(0.08)
                 continue
             # 同一代际下构建失败：有已验证 idx 时进入回退并清理半成品；否则让 handler 按 500 处理。
@@ -1176,7 +1198,7 @@ def _build_snapshot(vs, cfg, claimed_sig):
 
 def _snapshot_lookup(vs, cfg):
     """取当前代际的只读快照；必要时单飞构建/回退旧 BM25。返回带 release 标记的结果。"""
-    deadline = time.monotonic() + max(0.1, _snap_win_sec(cfg, "snapshot_wait_sec", 45.0))
+    deadline = time.monotonic() + max(0.1, _snap_win_sec(cfg, "snapshot_wait_sec", _SNAPSHOT_WAIT_DEFAULT_SEC))
     while True:
         try:
             s0 = _index_sig(vs, cfg)
@@ -1234,6 +1256,15 @@ def _warm_snapshot_worker(cfg):
     except Exception as e:
         print("[vecserve] 检索快照预热失败（%s: %s）"
               % (type(e).__name__, str(e)[:160]), flush=True)
+
+
+def _warm_snapshot_explicit(cfg):
+    """显式预热（POST /snapshot/warm）：若在失败冷却且当前无构建，允许用户主动提前重试。"""
+    with _snapshot_cond:
+        if _snapshot.get("building") is None:
+            _snapshot_fail["until"] = 0.0
+    _warm_snapshot_worker(cfg)
+
 
 _vindex_mod = [None]
 
@@ -1531,6 +1562,13 @@ def make_handler(cfg, server_holder):
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
                     self._send({"scores": s, "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
+                elif self.path.startswith("/snapshot/warm"):
+                    # 只触发后台预热，不在 HTTP 请求里阻塞完整构建（接口返回 202）。
+                    if _state["embed"] is None:
+                        raise IndexUpdating("模型尚未就绪，暂时不能预热检索快照")
+                    threading.Thread(target=_warm_snapshot_explicit, args=(cfg,),
+                                     name="vec-snapshot-warm", daemon=True).start()
+                    self._send({"ok": True, "started": True, "snapshot": _snapshot_public_stats()}, 202)
                 elif self.path.startswith("/search"):
                     # 常驻进程内直接检索：快照缓存/单飞构建只在这里接线，打分与融合复用 vindex.search。
                     t_req = time.perf_counter()

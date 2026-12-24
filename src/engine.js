@@ -311,6 +311,46 @@ export async function stats(cfg) {
   }
 }
 
+/**
+ * 等待并（必要时）触发检索快照预热。health.embed=true 只代表模型加载完，
+ * 稀疏快照可能仍在构建；服务卡/预热任务必须等到 snapshot.state=ready 才算完成。
+ * 返回 {ok, snapshot, stats, launched}；失败/超时返回 ok:false 由调用方决定是否报错。
+ */
+export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, signal = null } = {}) {
+  const budget = Math.max(1000, Number(timeoutMs) || 90000)
+  const deadline = Date.now() + budget
+  let launched = false
+  let launchedAt = 0
+  let sawBuilding = false
+  let last = null
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('已取消')
+    const st = await stats(cfg)
+    last = st && st.snapshot ? st.snapshot : null
+    if (last && last.state === 'ready') return { ok: true, snapshot: last, stats: st, launched }
+    if (last && last.state === 'building') sawBuilding = true
+    // 已经亲眼看到这次构建从 building 走到 fallback：它是刚发生的真实失败，
+    // 必须尊重冷却，不能立刻 POST 再触发一次昂贵构建。只有初始 empty/error
+    // （例如上次已冷却完或预建线程根本没启动）才主动触发一次。
+    if (!launched && !sawBuilding && last && last.state !== 'ready' && last.state !== 'building') {
+      launched = true
+      launchedAt = Date.now()
+      try {
+        await httpJson(cfg, '/snapshot/warm', { method: 'POST', body: {}, timeoutMs: 2500, signal })
+      } catch (error) {
+        if (signal?.aborted) throw new Error('已取消')
+        // 旧服务/瞬时网络错误：继续靠 /stats 判断；有构建进展或超时会得到明确结果。
+      }
+    }
+    const unstable = last && (last.state === 'fallback' || last.state === 'error')
+    if (unstable && (sawBuilding || (launched && Date.now() - launchedAt > 2000))) {
+      return { ok: false, error: `检索快照预热失败：${last.last_error_type || last.state}`, snapshot: last, launched }
+    }
+    await sleepWithSignal(intervalMs, signal)
+  }
+  return { ok: false, error: '等待检索快照预热超时', snapshot: last, launched }
+}
+
 export async function shutdown(cfg) {
   try {
     return await httpJson(cfg, '/shutdown', { method: 'POST', timeoutMs: 4000 })
@@ -513,11 +553,12 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
     if (rerank === true || rerank === false) body.rerank = rerank
 
     let data = null
+    let sawUpdating = false
     for (let attempt = 0; ; attempt += 1) {
       const remain = deadline - Date.now()
       if (remain <= 0) {
         const timeoutErr = new Error('检索预算已用尽')
-        if (allowCli === false) timeoutErr.noCliFallback = true
+        if (allowCli === false || sawUpdating) timeoutErr.noCliFallback = true
         throw timeoutErr
       }
       try {
@@ -532,6 +573,7 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
         if (signal?.aborted) throw new Error('已取消')
         // 索引正处于原子替换窗口：只在剩余预算内做至多 2 次短退避，绝不派生慢 CLI。
         if (error?.status === 503 && error?.code === 'index_updating') {
+          sawUpdating = true
           const retryDelay = attempt === 0 ? 150 : 300
           if (attempt >= 2 || deadline - Date.now() <= retryDelay) {
             const busy = new Error('向量服务索引更新中，检索预算已用尽（' + (error?.message || error) + '）')
@@ -540,6 +582,13 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
           }
           await sleepWithSignal(retryDelay, signal)
           continue
+        }
+        // 已经收到过 index_updating，后续重试无论超时还是断连都仍属于索引更新故障；
+        // 绝不能因超时错误没有 status 就在外层误走 CLI 回退。
+        if (sawUpdating) {
+          const busy = new Error('向量服务索引更新中，重试未在预算内完成（' + (error?.message || error) + '）')
+          busy.noCliFallback = true
+          throw busy
         }
         throw error
       }

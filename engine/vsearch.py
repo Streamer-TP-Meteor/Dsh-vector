@@ -38,8 +38,10 @@ def cmd_index(cfg, a):
 def cmd_search(cfg, a):
     use_rerank = True if a.rerank else (False if a.no_rerank else None)
     srcs = [x.strip() for x in (a.srcs or "").split(",") if x.strip()] or None
+    # CLI 是一次性的进程：常驻服务不在时走旧 BM25 兜底，不要为一条查询重建整份
+    # SparseSnapshot（60k 级索引要十几到二十多秒且多占一大块内存，反而比 3.1.0 慢）。
     hits, info = vindex.search(cfg, a.query, k=a.k, use_rerank=use_rerank, src=a.src,
-                               srcs=srcs, verbose=a.verbose)
+                               srcs=srcs, verbose=a.verbose, snapshot=False)
     if a.json:
         print(json.dumps({"hits": hits, "info": info}, ensure_ascii=False, indent=1))
         return

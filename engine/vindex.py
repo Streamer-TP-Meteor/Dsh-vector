@@ -3947,8 +3947,9 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
            snapshot=None, in_service=False):
     """混合检索。
 
-    snapshot=None：用传进来的 idx 现建一次快照（CLI 单次调用路径）；snapshot=False：强制走
-    旧 BM25 回退（服务构建失败时用）；传 SparseSnapshot：使用常驻服务缓存的只读快照。
+    snapshot=None：显式要求用传进来的 idx 现建一次快照（评测/探针等可复用 idx 的批处理）；
+    snapshot=False：走旧 BM25（CLI 单次调用与服务回退使用，避免重复构建快照）；
+    传 SparseSnapshot：使用常驻服务缓存的只读快照。
     in_service=True 时跳过 ensure_service 的自连 HTTP（服务自己就是 embedding 提供方）。
     """
     cfg_s = cfg["search"]

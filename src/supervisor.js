@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
 import { readConfig } from './config.js'
-import { buildIndex, ensureService, health, lastSearchAt, startService, stopService, waitServiceDown } from './engine.js'
+import { buildIndex, ensureService, health, lastSearchAt, startService, stopService, waitServiceDown, warmSnapshot } from './engine.js'
 import { pushEvent } from './events.js'
 import { startJob, waitIdle } from './jobs.js'
 
@@ -1938,9 +1938,14 @@ export function createSupervisor({
 
   async function warmService(config) {
     const current = await healthImpl(config)
+    const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
     if (current && current.embed) {
       wasRunning = true
-      return { ok: true, already: true }
+      // 服务/模型已在运行，但快照可能还在构建或上次失败；预热必须等到 snapshot=ready，
+      // 不能拿 health.embed=true 当作“预热完成”。必要时 warmSnapshot 会触发重建。
+      const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs })
+      if (!ready.ok) return { ok: false, error: ready.error, snapshot: ready.snapshot }
+      return { ok: true, already: true, snapshot_ready: true, snapshot: ready.snapshot }
     }
     note('info', '预热向量服务…')
     const job = startJob({
@@ -1949,7 +1954,10 @@ export function createSupervisor({
       runner: async ({ log: jobLog }) => {
         const h = await startService(config, { onLine: () => {} })
         jobLog(`服务就绪：embed=${Boolean(h?.embed)} rerank=${Boolean(h?.rerank)}`)
-        return { embed: Boolean(h?.embed), rerank: Boolean(h?.rerank) }
+        const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs })
+        if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+        jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
+        return { embed: Boolean(h?.embed), rerank: Boolean(h?.rerank), snapshot_ready: true, snapshot: ready.snapshot }
       },
     })
     if (!job.ok) return { ok: false, error: job.error }
