@@ -41,7 +41,7 @@
   },
   "releaseDate": "2026-12-25",
   "dshCompat": {
-    "verifiedOn": "0.2.3-alpha.2",
+    "verifiedOn": "0.3.0-rc.5",
     "note": "Only a floor is declared: newer DSH releases are never blocked. The plugin degrades gracefully instead of refusing to load."
   },
   "dsh": {
