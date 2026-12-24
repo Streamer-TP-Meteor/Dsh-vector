@@ -315,6 +315,10 @@ export function makeRoutes({
           const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
           const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs, signal })
           if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+          if (ready.legacy) {
+            jobLog('检测到旧版向量服务（未接管检索快照），按 embed 就绪兼容完成；显式重启服务后可启用 3.2.0 快照')
+            return { ...(result || {}), snapshot_ready: false, legacy: true, snapshot: null }
+          }
           jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
           return { ...(result || {}), snapshot_ready: true, snapshot: ready.snapshot }
         },
@@ -333,6 +337,10 @@ export function makeRoutes({
           const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
           const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs, signal })
           if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+          if (ready.legacy) {
+            jobLog('检测到旧版向量服务（未接管检索快照），按 embed 就绪兼容完成；显式重启服务后可启用 3.2.0 快照')
+            return { ...(result || {}), snapshot_ready: false, legacy: true, snapshot: null }
+          }
           jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
           return { ...(result || {}), snapshot_ready: true, snapshot: ready.snapshot }
         },

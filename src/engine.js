@@ -316,39 +316,88 @@ export async function stats(cfg) {
  * 稀疏快照可能仍在构建；服务卡/预热任务必须等到 snapshot.state=ready 才算完成。
  * 返回 {ok, snapshot, stats, launched}；失败/超时返回 ok:false 由调用方决定是否报错。
  */
-export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, signal = null } = {}) {
+export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, retryIntervalMs = 2000, signal = null } = {}) {
   const budget = Math.max(1000, Number(timeoutMs) || 90000)
+  const retryGap = Math.max(0, Number(retryIntervalMs) || 2000)
   const deadline = Date.now() + budget
   let launched = false
-  let launchedAt = 0
+  let launchCount = 0
+  let firstLaunchedAt = 0
+  let lastLaunchAt = 0
   let sawBuilding = false
+  let baselineBuildCount = 0
+  let requireGrowth = false
   let last = null
+  let lastStats = null
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('已取消')
     const st = await stats(cfg)
-    last = st && st.snapshot ? st.snapshot : null
-    if (last && last.state === 'ready') return { ok: true, snapshot: last, stats: st, launched }
-    if (last && last.state === 'building') sawBuilding = true
-    // 已经亲眼看到这次构建从 building 走到 fallback：它是刚发生的真实失败，
-    // 必须尊重冷却，不能立刻 POST 再触发一次昂贵构建。只有初始 empty/error
-    // （例如上次已冷却完或预建线程根本没启动）才主动触发一次。
-    if (!launched && !sawBuilding && last && last.state !== 'ready' && last.state !== 'building') {
-      launched = true
-      launchedAt = Date.now()
-      try {
-        await httpJson(cfg, '/snapshot/warm', { method: 'POST', body: {}, timeoutMs: 2500, signal })
-      } catch (error) {
-        if (signal?.aborted) throw new Error('已取消')
-        // 旧服务/瞬时网络错误：继续靠 /stats 判断；有构建进展或超时会得到明确结果。
+    lastStats = st
+    if (st && typeof st === 'object' && !(st.snapshot && typeof st.snapshot === 'object')) {
+      // 3.1 的 /stats 是合法响应，只是没有 snapshot 字段（或为 null）。按旧 health.embed
+      // 口径兼容完成，不能把滚动升级窗口误判成预热失败并空转到 90 秒。
+      let embedReady = st.embed_ready === true
+      if (!embedReady) {
+        const h = await health(cfg)
+        embedReady = Boolean(h && h.embed)
       }
+      if (embedReady) return { ok: true, legacy: true, snapshot: null, stats: st, launched: false }
+      last = null
+    } else {
+      last = st && st.snapshot && typeof st.snapshot === 'object' ? st.snapshot : null
     }
-    const unstable = last && (last.state === 'fallback' || last.state === 'error')
-    if (unstable && (sawBuilding || (launched && Date.now() - launchedAt > 2000))) {
-      return { ok: false, error: `检索快照预热失败：${last.last_error_type || last.state}`, snapshot: last, launched }
+    if (last) {
+      // 看到 stale/updating 且手里还有旧 build_count：以当前计数为新基线，必须等它增长。
+      if (!sawBuilding && (last.state === 'stale' || (last.state === 'updating' && Number(last.build_count) > 0))) {
+        baselineBuildCount = Number(last.build_count) || 0
+        requireGrowth = true
+      }
+      if (last.state === 'ready') {
+        const grew = !requireGrowth || Number(last.build_count) > baselineBuildCount
+        if (grew) return { ok: true, legacy: false, snapshot: last, stats: st, launched }
+      }
+      if (last.state === 'building') sawBuilding = true
+      const unstable = last.state === 'fallback' || last.state === 'error'
+      // 已经亲眼看到这次构建从 building 走到 fallback：它是刚发生的真实失败，
+      // 必须尊重冷却，不能立刻 POST 再触发一次昂贵构建。
+      if (unstable && (sawBuilding || (launched && Date.now() - firstLaunchedAt > 2000))) {
+        return {
+          ok: false,
+          legacy: false,
+          error: `检索快照预热失败：${last.last_error_type || last.state}`,
+          snapshot: last,
+          stats: st,
+          launched,
+        }
+      }
+      const readyButOld = last.state === 'ready' && requireGrowth && !(Number(last.build_count) > baselineBuildCount)
+      const triggerable = last.state === 'stale' || last.state === 'updating' || last.state === 'empty' || readyButOld
+      // stale/updating/empty 可重试，但两次 POST 至少间隔 retryGap；building 时绝不重复 POST。
+      // 初始 error/fallback 只保留原有的一次显式尝试，之后观察约 2 秒并如实返回失败，不反复解除冷却。
+      const shouldLaunch =
+        !sawBuilding &&
+        ((triggerable && (!launched || Date.now() - lastLaunchAt >= retryGap)) ||
+          (!launched && unstable))
+      if (shouldLaunch) {
+        if (!launched) {
+          baselineBuildCount = Number(last.build_count) || 0
+          requireGrowth = last.state === 'stale' || (last.state === 'updating' && Number(last.build_count) > 0)
+        }
+        launched = true
+        launchCount += 1
+        lastLaunchAt = Date.now()
+        if (!firstLaunchedAt) firstLaunchedAt = lastLaunchAt
+        try {
+          await httpJson(cfg, '/snapshot/warm', { method: 'POST', body: {}, timeoutMs: 2500, signal })
+        } catch (error) {
+          if (signal?.aborted) throw new Error('已取消')
+          // 文件替换窗口/瞬时网络错误：不把 launched 当成成功，后续按 retryGap 自动补发。
+        }
+      }
     }
     await sleepWithSignal(intervalMs, signal)
   }
-  return { ok: false, error: '等待检索快照预热超时', snapshot: last, launched }
+  return { ok: false, legacy: false, error: '等待检索快照预热超时', snapshot: last, stats: lastStats, launched, launchCount }
 }
 
 export async function shutdown(cfg) {

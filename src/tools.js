@@ -285,6 +285,13 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
     execute: async () => {
       const state = await buildState({ version: 'tool' })
       const recall = runtime?.recall
+      // output.schema 把 snapshot 声明为 object；服务停止或仍是 3.1（/stats 无 snapshot）
+      // 时 state 里是 null。snapshot 不在 required 中，因此没有真实对象时省略该键，
+      // 既满足 schema，也让 render 的 snapshot?.state 保持 n/a。
+      const snapshot =
+        state.service.snapshot && typeof state.service.snapshot === 'object' && !Array.isArray(state.service.snapshot)
+          ? state.service.snapshot
+          : null
       return {
         ok: true,
         recall: recall && typeof recall.snapshot === 'function' ? recall.snapshot() : null,
@@ -295,7 +302,7 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
           rssMb: state.service.rssMb,
           calls: state.service.calls,
           rerank: state.service.rerank,
-          snapshot: state.service.snapshot ?? null,
+          ...(snapshot ? { snapshot } : {}),
         },
         index: {
           chunks: state.index.chunks,

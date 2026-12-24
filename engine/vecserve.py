@@ -983,6 +983,9 @@ _SNAPSHOT_BUILD_ATTEMPTS = 3
 _snapshot_cond = threading.Condition(threading.Lock())
 _snapshot = {"sig": None, "snap": None, "idx": None, "idx_sig": None,
              "building": None, "build_started": 0.0}
+# 最近一次 lookup 使用的索引实现/配置，供无参 _snapshot_public_stats() 的单元测试
+# 也能按真实磁盘签名判定 stale；HTTP 处理器始终显式传 cfg，不依赖这个提示。
+_snapshot_disk = {"vs": None, "cfg": None}
 _snapshot_fail = {"sig": None, "count": 0, "until": 0.0,
                   "last_error_type": None, "last_error_at": None}
 _snapshot_stats = {"build_count": 0, "fallback_count": 0, "hit_count": 0, "miss_count": 0,
@@ -1019,18 +1022,41 @@ def _safe_index_sig(vs, cfg):
         return None
 
 
-def _snapshot_public_stats():
+def _snapshot_public_stats(cfg=None, vs=None):
+    """公开快照状态；ready 必须同时满足「内存有快照」且「签名等于当前磁盘四文件」。
+
+    仅看内存 snap 会把磁盘已换代、尚未有人搜索的旧快照误报成 ready，预热调用方
+    因而假完成。这里只读 stat，不触发构建；stale/updating 由客户端显式 POST warm。
+    """
+    if cfg is None:
+        cfg = _snapshot_disk.get("cfg")
+    if vs is None:
+        vs = _snapshot_disk.get("vs")
+    if vs is None and cfg is not None:
+        vs = _vindex()
+    cur_sig = _safe_index_sig(vs, cfg) if (cfg is not None and vs is not None) else None
     with _snapshot_cond:
         st = dict(_snapshot_stats)
         st["last_timings"] = dict(st["last_timings"]) if st.get("last_timings") else None
         st["supported"] = True
+        fail_type = _snapshot_fail.get("last_error_type")
+        fail_sig = _snapshot_fail.get("sig")
         if _snapshot.get("building") is not None:
             st["state"] = "building"
-        elif _snapshot_fail.get("last_error_type"):
-            # 新一代代际失败时旧快照不可再用：先报 fallback/error，不能因手里还攥着上一代而显示 ready。
+        elif fail_type and (cfg is None or fail_sig == cur_sig):
+            # 同一代际失败时旧快照不可再用：先报 fallback/error，不能显示 ready。
+            # 已知 cfg 但四文件暂时 stat 不到（cur_sig=None）不算同一代际失败，走 updating/empty。
             st["state"] = "fallback" if time.monotonic() < _snapshot_fail["until"] else "error"
         elif _snapshot.get("snap") is not None:
-            st["state"] = "ready"
+            if cur_sig is None:
+                st["state"] = "updating"
+            elif _snapshot.get("sig") != cur_sig:
+                st["state"] = "stale"
+            else:
+                st["state"] = "ready"
+        elif fail_type and cur_sig is not None and fail_sig != cur_sig:
+            # 旧代际失败冷却不阻塞新代际：磁盘已更新，等待显式预热。
+            st["state"] = "stale"
         else:
             st["state"] = "empty"
         return st
@@ -1198,6 +1224,7 @@ def _build_snapshot(vs, cfg, claimed_sig):
 
 def _snapshot_lookup(vs, cfg):
     """取当前代际的只读快照；必要时单飞构建/回退旧 BM25。返回带 release 标记的结果。"""
+    _snapshot_disk.update(vs=vs, cfg=cfg)
     deadline = time.monotonic() + max(0.1, _snap_win_sec(cfg, "snapshot_wait_sec", _SNAPSHOT_WAIT_DEFAULT_SEC))
     while True:
         try:
@@ -1536,7 +1563,7 @@ def make_handler(cfg, server_holder):
                             "active": _state.get("active") or 0, "index_leases": _lease_alive(),
                             "embed_splits": _state.get("embed_splits") or 0,
                             "embed_truncated": _state.get("embed_truncated") or 0,
-                            "snapshot": _snapshot_public_stats(),
+                            "snapshot": _snapshot_public_stats(cfg),
                             # S-P1：与 /health 同名同义的实例身份字段（既有键名一个没动）
                             "service_pid": os.getpid(), "started_at": started_at_iso()})
             else:
@@ -1568,7 +1595,7 @@ def make_handler(cfg, server_holder):
                         raise IndexUpdating("模型尚未就绪，暂时不能预热检索快照")
                     threading.Thread(target=_warm_snapshot_explicit, args=(cfg,),
                                      name="vec-snapshot-warm", daemon=True).start()
-                    self._send({"ok": True, "started": True, "snapshot": _snapshot_public_stats()}, 202)
+                    self._send({"ok": True, "started": True, "snapshot": _snapshot_public_stats(cfg)}, 202)
                 elif self.path.startswith("/search"):
                     # 常驻进程内直接检索：快照缓存/单飞构建只在这里接线，打分与融合复用 vindex.search。
                     t_req = time.perf_counter()

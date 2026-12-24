@@ -1945,6 +1945,10 @@ export function createSupervisor({
       // 不能拿 health.embed=true 当作“预热完成”。必要时 warmSnapshot 会触发重建。
       const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs })
       if (!ready.ok) return { ok: false, error: ready.error, snapshot: ready.snapshot }
+      if (ready.legacy) {
+        note('info', '旧版向量服务未接管检索快照，按 embed 就绪兼容完成；显式重启服务后可启用 3.2.0 快照')
+        return { ok: true, already: true, snapshot_ready: false, legacy: true, snapshot: null }
+      }
       return { ok: true, already: true, snapshot_ready: true, snapshot: ready.snapshot }
     }
     note('info', '预热向量服务…')
@@ -1956,6 +1960,10 @@ export function createSupervisor({
         jobLog(`服务就绪：embed=${Boolean(h?.embed)} rerank=${Boolean(h?.rerank)}`)
         const ready = await warmSnapshot(config, { timeoutMs: snapTimeoutMs })
         if (!ready.ok) throw new Error(ready.error || '检索快照预热失败')
+        if (ready.legacy) {
+          jobLog('检测到旧版向量服务（未接管检索快照），按 embed 就绪兼容完成；显式重启服务后可启用 3.2.0 快照')
+          return { embed: Boolean(h?.embed), rerank: Boolean(h?.rerank), snapshot_ready: false, legacy: true, snapshot: null }
+        }
         jobLog(`检索快照就绪：build_ms=${ready.snapshot?.last_build_ms ?? 0} state=${ready.snapshot?.state}`)
         return { embed: Boolean(h?.embed), rerank: Boolean(h?.rerank), snapshot_ready: true, snapshot: ready.snapshot }
       },
