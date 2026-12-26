@@ -301,6 +301,13 @@ export async function readConfig() {
     error = caught instanceof Error ? caught.message : String(caught)
   }
   const config = deepMerge(clone(DEFAULTS), raw || {})
+  // 3.2.1：deepMerge 会把缺省 service.port=8479 填进来，调用方无法再分辨“文件里显式写了端口”
+  // 还是默认值。在合并前记录到不可枚举属性（不参与 JSON.stringify / 对象展开 / 配置写盘），
+  // 供索引后主动预热的安全闸使用：没有显式端口时绝不探测（可能误连默认端口上的现役服务）。
+  const rawService = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.service : null
+  const rawPort = rawService && typeof rawService === 'object' && !Array.isArray(rawService) ? rawService.port : undefined
+  const explicitServicePort = rawPort !== undefined && rawPort !== null && rawPort !== '' && Number.isFinite(Number(rawPort)) && Number(rawPort) > 0
+  Object.defineProperty(config, '__explicitServicePort', { value: explicitServicePort, enumerable: false, writable: false, configurable: false })
   // 隐私收敛迁移：auto_archive 默认改 false 之后，文件里**没写**这一项的老用户按旧行为补 true
   // （只改内存里的 config，不落盘；用户下次保存设置时才变成显式）。新装没有 raw，走新默认 false。
   const migratedAutoArchive = migrateImplicitAutoArchive(config, raw).migrated

@@ -22,7 +22,7 @@ JSON/取结果的开销）。**判断超时请用 infer_ms**：并发时 ms 会�
 
 由 vindex.ensure_service() 按需拉起（detached），也可以手动：python vecserve.py
 """
-import os, sys, json, time, argparse, threading, queue, ctypes, hmac, secrets, io
+import os, sys, json, time, argparse, threading, queue, ctypes, hmac, secrets, io, shutil, subprocess
 from datetime import datetime
 
 import numpy as np
@@ -47,6 +47,10 @@ _state = {
     "last_busy_at": 0.0, "boundary_seen": False,
     "trims": 0, "last_trim_at": 0.0,
     "embed_splits": 0, "embed_truncated": 0,
+    # 3.2.1：内存峰值首次被观测到的时刻/阶段（PeakWorkingSetSize 本身不带时间戳，
+    # 由每次 _mem_snapshot() 采样发现新高时记录；阶段由快照构建等路径设置）。
+    "stage": "idle", "peak_ws_tracked_mb": 0.0,
+    "peak_ws_observed_at": None, "peak_ws_observed_stage": None,
 }
 
 
@@ -64,7 +68,16 @@ _state = {
 # （InferWorkerDead），绝不静默挂到 timeout。
 _worker_lock = threading.Lock()
 _worker = {"thread": None, "started": False, "respawns": 0}
-_work_q = queue.Queue()
+# 3.2.1：查询嵌入优先于文档批量嵌入。索引期间文档块会连续塞满单推理队列；
+# 若与查询同用 FIFO，自动召回的单条查询要排在几十个文档批后面，2 秒预算内拿不到向量。
+# 用 (优先级, 序号) 的小顶堆：查询嵌入优先级 0，文档嵌入/重排等普通任务 10；
+# 同一优先级仍严格 FIFO。文档批在 encode 分片之间会调用 _yield_to_urgent_jobs() 让查询
+# 插入执行（默认每片最多 service.infer_doc_slice_texts=4 条），不靠抢占线程、不增推理线程。
+_PRIORITY_QUERY = 0
+_PRIORITY_NORMAL = 10
+_work_q = queue.PriorityQueue()
+_priority_seq = 0
+_priority_seq_lock = threading.Lock()
 _WAIT_POLL = 0.2  # 秒：_wait 巡检存活/超时的间隔
 
 
@@ -122,21 +135,55 @@ class _Job(object):
         self.t_end = 0.0     # perf_counter：推理结束时刻
 
 
+def _run_job(job):
+    """在常驻 worker 线程里执行一条任务（普通任务与协作插入的查询共用同一线程）。"""
+    job.t_start = time.perf_counter()
+    try:
+        job.result = job.fn(*job.args, **job.kwargs)
+    except BaseException as e:  # 原样抛回等待方
+        job.error = e
+    finally:
+        job.t_end = time.perf_counter()
+        job.done.set()
+
+
 def _worker_loop():
     while True:
-        job = _work_q.get()
-        if job is None:  # 退出信号
+        item = _work_q.get()
+        if item is None:  # 防御分支：当前没有任何调用方向堆里投放 None（真实元素为 (prio,seq,job)）
             return
+        job = item[2] if isinstance(item, tuple) else item
         if job.cancelled:  # handler 已超时/判死放弃，别再白跑一遍
             continue
-        job.t_start = time.perf_counter()
+        _run_job(job)
+
+
+def _yield_to_urgent_jobs(max_jobs=8, max_sec=1.0):
+    """普通任务的分片边界：先执行堆顶高优先级查询嵌入，再继续当前文档/重排任务。
+
+    只在常驻推理 worker 线程内调用；嵌套执行仍是同一个线程，不会新建 PyTorch 线程池。
+    只取优先级严格小于 NORMAL 的任务；同级文档任务插回去保持原 FIFO，不抢占它们。
+    复核二轮 L2：每次让出最多 max_jobs 条或 max_sec 秒，防持续查询洪流把当前文档任务饿死。
+    外层任务的 infer_ms 会计入嵌套查询耗时（仅诊断口径；查询自身计时准确）。
+    """
+    started = time.monotonic()
+    ran = 0
+    while ran < int(max_jobs) and (time.monotonic() - started) < float(max_sec):
         try:
-            job.result = job.fn(*job.args, **job.kwargs)
-        except BaseException as e:  # 原样抛回等待方
-            job.error = e
-        finally:
-            job.t_end = time.perf_counter()
-            job.done.set()
+            item = _work_q.get_nowait()
+        except queue.Empty:
+            return
+        if item is None or not isinstance(item, tuple):
+            _work_q.put(item)
+            return
+        prio, _seq, job = item
+        if prio >= _PRIORITY_NORMAL:
+            _work_q.put(item)
+            return
+        if job.cancelled:
+            continue
+        _run_job(job)
+        ran += 1
 
 
 def _worker_alive():
@@ -168,12 +215,16 @@ def _ensure_worker():
     return _worker["thread"]
 
 
-def _submit(fn, *args, **kwargs):
-    """往 worker 队列里放一条任务（不等待）。"""
+def _submit(fn, *args, _priority=_PRIORITY_NORMAL, **kwargs):
+    """往 worker 队列里放一条任务（不等待）。_priority 越小越先执行，同级 FIFO。"""
+    global _priority_seq
     _ensure_worker()
     job = _Job(fn, args, kwargs)
     job.t_submit = time.perf_counter()
-    _work_q.put(job)
+    with _priority_seq_lock:
+        _priority_seq += 1
+        seq = _priority_seq
+    _work_q.put((int(_priority), seq, job))
     return job
 
 
@@ -210,9 +261,9 @@ def _job_times_ms(job):
     return max(0, int(round((t1 - t0) * 1000))), max(0, int(round((t2 - t1) * 1000)))
 
 
-def _timed_in_worker(fn, *args, timeout=300.0, **kwargs):
+def _timed_in_worker(fn, *args, timeout=300.0, _priority=_PRIORITY_NORMAL, **kwargs):
     """同 _run_in_worker，但额外返回 (queue_ms, infer_ms)。"""
-    job = _submit(fn, *args, **kwargs)
+    job = _submit(fn, *args, _priority=_priority, **kwargs)
     res = _wait(job, timeout)
     q_ms, i_ms = _job_times_ms(job)
     return res, q_ms, i_ms
@@ -250,8 +301,19 @@ def _mem_snapshot():
         c.cb = ctypes.sizeof(c)
         if ps.GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
             mb = 1048576.0
-            return (round(c.WorkingSetSize / mb, 1), round(c.PeakWorkingSetSize / mb, 1),
-                    round(c.PagefileUsage / mb, 1))
+            ws = round(c.WorkingSetSize / mb, 1)
+            peak = round(c.PeakWorkingSetSize / mb, 1)
+            commit = round(c.PagefileUsage / mb, 1)
+            # 3.2.1：PeakWorkingSetSize 是进程生命周期最高水位，本身没有时间戳；
+            # 每次采样发现新高就记下观测时刻与阶段（_state 在模块顶部已定义）。
+            try:
+                if peak > float(_state.get("peak_ws_tracked_mb") or 0.0) + 0.05:
+                    _state["peak_ws_tracked_mb"] = peak
+                    _state["peak_ws_observed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+                    _state["peak_ws_observed_stage"] = _state.get("stage") or "unknown"
+            except Exception:
+                pass
+            return (ws, peak, commit)
     except Exception:
         pass
     return None, None, None
@@ -487,22 +549,34 @@ def _embed_inline(cfg, texts, kind):
         lens = [max(1, int(len(t) * 0.7) + 8) for t in texts]
     groups = plan_embed_batches(lens, budget)
     bs = int(emb_cfg.get("batch", 4))
+    # 3.2.1：真实模型实测一次 encode 32 条文档 ≈ 12 秒；仅在任务之间排优先级仍会让
+    # 恰好排在后面的自动召回等完整个 12 秒。文档批在 encode 分片间协作让出，默认每片
+    # 最多 4 条（service.infer_doc_slice_texts=1..32 可调；查嵌入本身不再切片）。
+    if kind != "query":
+        try:
+            slice_n = int((cfg.get("service") or {}).get("infer_doc_slice_texts", 4))
+        except (TypeError, ValueError):
+            slice_n = 4
+        slice_n = max(1, min(32, slice_n))
+        groups = [g[k:k + slice_n] for g in groups for k in range(0, len(g), slice_n)]
     if len(groups) > 1 or cut:
         _state["embed_splits"] = int(_state.get("embed_splits") or 0) + 1
         print("[vecserve] 请求拆批：%d 条 / 预算 %d token → %d 批（最长单条 %d token）"
               % (len(texts), budget, len(groups), max(lens) if lens else 0), flush=True)
     out = [None] * len(texts)
-    with _lock:
-        with torch.inference_mode():
-            for idxs in groups:
-                part = [texts[i] for i in idxs]
+    for idxs in groups:
+        if kind != "query":
+            _yield_to_urgent_jobs()
+        part = [texts[i] for i in idxs]
+        with _lock:
+            with torch.inference_mode():
                 v = m.encode(part, batch_size=min(max(1, bs), max(1, len(part))),
                              normalize_embeddings=True, convert_to_numpy=True,
                              show_progress_bar=False,
                              prompt_name="query" if (kind == "query" and has_prompt) else None)
-                v = np.asarray(v, dtype=np.float32)
-                for r, i in enumerate(idxs):
-                    out[i] = v[r]
+        v = np.asarray(v, dtype=np.float32)
+        for r, i in enumerate(idxs):
+            out[i] = v[r]
     _state["last_embed_at"] = time.time()
     if any(x is None for x in out):
         miss = sum(1 for x in out if x is None)
@@ -517,7 +591,8 @@ def do_embed(cfg, texts, kind):
     """
     _state["active"] = int(_state.get("active") or 0) + 1
     try:
-        return _timed_in_worker(_embed_inline, cfg, texts, kind, timeout=_req_timeout(cfg))
+        return _timed_in_worker(_embed_inline, cfg, texts, kind, timeout=_req_timeout(cfg),
+                                _priority=_PRIORITY_QUERY if kind == "query" else _PRIORITY_NORMAL)
     finally:
         _state["active"] = max(0, int(_state.get("active") or 0) - 1)
 
@@ -530,11 +605,14 @@ def _rerank_inline(cfg, query, docs, batch=4, max_len=1024):
         raise RuntimeError(_state["rerank_err"] or "rerank 未就绪")
     tok, model = r["tok"], r["model"]
     out = []
-    with _lock:
-        with torch.inference_mode():
-            for i in range(0, len(docs), batch):
-                part = docs[i:i + batch]
-                texts = [R_PRE + "<Instruct>: " + INSTR + "\n<Query>: " + query + "\n<Document>: " + d + R_SUF for d in part]
+    for i in range(0, len(docs), batch):
+        # 重排也是普通优先级长任务：每批评分前让已排队的查询嵌入先走，避免自动召回
+        # 在显式重排期间被拖过预算；锁按批获取，嵌套查询才拿得到 _lock。
+        _yield_to_urgent_jobs()
+        part = docs[i:i + batch]
+        texts = [R_PRE + "<Instruct>: " + INSTR + "\n<Query>: " + query + "\n<Document>: " + d + R_SUF for d in part]
+        with _lock:
+            with torch.inference_mode():
                 enc = tok(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_len)
                 logits = model(**enc).logits[:, -1, :]
                 two = logits[:, [r["no"], r["yes"]]].float()
@@ -982,7 +1060,10 @@ _SNAPSHOT_FILES = ("vectors", "meta", "tokens", "manifest")
 _SNAPSHOT_BUILD_ATTEMPTS = 3
 _snapshot_cond = threading.Condition(threading.Lock())
 _snapshot = {"sig": None, "snap": None, "idx": None, "idx_sig": None,
-             "building": None, "build_started": 0.0}
+             "building": None, "build_started": 0.0,
+             # 3.2.1：正在使用已发布快照的 HTTP 搜索读者数（仅检索 handler 计入并释放）。
+             # 换代重建前等它们读完，避免在途读者把旧快照拖进新一代构建的峰值。
+             "readers": 0}
 # 最近一次 lookup 使用的索引实现/配置，供无参 _snapshot_public_stats() 的单元测试
 # 也能按真实磁盘签名判定 stale；HTTP 处理器始终显式传 cfg，不依赖这个提示。
 _snapshot_disk = {"vs": None, "cfg": None}
@@ -990,7 +1071,22 @@ _snapshot_fail = {"sig": None, "count": 0, "until": 0.0,
                   "last_error_type": None, "last_error_at": None}
 _snapshot_stats = {"build_count": 0, "fallback_count": 0, "hit_count": 0, "miss_count": 0,
                    "last_build_ms": 0, "last_total_ms": 0, "last_timings": None,
-                   "last_cache": None, "last_error_type": None, "last_error_at": None}
+                   "last_cache": None, "last_error_type": None, "last_error_at": None,
+                   # 3.2.1：最近一次构建的阶段内存/时间/触发来源（诊断换代峰值）
+                   "last_build_at": None, "last_build_trigger": None,
+                   "last_build_rss_before_mb": None, "last_build_rss_after_load_mb": None,
+                   "last_build_rss_after_mb": None, "last_build_seen_peak_mb": None,
+                   "last_build_commit_before_mb": None, "last_build_commit_after_mb": None,
+                   "last_build_trimmed": False, "last_build_reader_wait_ms": None,
+                   "last_build_readers_left": None,
+                   # 3.2.1：IndexUpdating（503）计数与最近一次原因（只记服务端固定话术，不含 query）
+                   "updating_count": 0, "last_updating_at": None,
+                   "last_updating_reason": None, "last_updating_ms": None}
+# 3.2.1：显式预热闸门。清失败冷却才可能重新触发昂贵构建；首次显式清除保留
+# （设置页/测试的合法用法），短时间内的重复清除请求返回 429，避免被串行刷重建。
+_warm_gate = {"last_cooldown_clear_mono": 0.0, "last_cooldown_clear_at": None,
+              "reject_count": 0, "last_reject_at": None,
+              "last_reject_mono_ts": None}
 _fallback_sem = threading.Semaphore(2)
 # 请求侧等待构建/回退名额的上限。默认必须明显小于自动召回 1.5–2s 的预算：
 # 构建中的服务直接回 503 让调用方降级；冷启动首查由该请求自己持锁构建，不受此等待限制。
@@ -1039,6 +1135,10 @@ def _snapshot_public_stats(cfg=None, vs=None):
         st = dict(_snapshot_stats)
         st["last_timings"] = dict(st["last_timings"]) if st.get("last_timings") else None
         st["supported"] = True
+        st["warm_reject_count"] = int(_warm_gate.get("reject_count") or 0)
+        st["last_warm_reject_at"] = _warm_gate.get("last_reject_at")
+        st["cooldown_clears"] = int(_warm_gate.get("clear_count") or 0)
+        st["last_cooldown_clear_at"] = _warm_gate.get("last_cooldown_clear_at")
         fail_type = _snapshot_fail.get("last_error_type")
         fail_sig = _snapshot_fail.get("sig")
         if _snapshot.get("building") is not None:
@@ -1070,6 +1170,31 @@ def _record_search_info(info, total_ms):
         _snapshot_stats["last_total_ms"] = int(total_ms)
         _snapshot_stats["last_timings"] = timings
         _snapshot_stats["last_cache"] = info.get("snapshot_cache")
+
+
+def _record_snapshot_updating(exc, elapsed_ms=None):
+    """3.2.1：把 503 IndexUpdating 计入 /stats.snapshot（只记固定原因，不记 query）。
+
+    last_error_type 仍只表示真实构建失败；这里用独立计数，避免把「正在构建/
+    正在更新」误报成失败。日志做 5 秒节流，防止并发首查刷屏。
+    """
+    try:
+        now_wall = datetime.now().astimezone().isoformat(timespec="seconds")
+        now_mono = time.monotonic()
+        with _snapshot_cond:
+            _snapshot_stats["updating_count"] = int(_snapshot_stats.get("updating_count") or 0) + 1
+            _snapshot_stats["last_updating_at"] = now_wall
+            _snapshot_stats["last_updating_reason"] = str(exc)[:160]
+            if elapsed_ms is not None:
+                _snapshot_stats["last_updating_ms"] = int(round(elapsed_ms))
+            last_log = float(_snapshot_stats.get("last_updating_log_mono") or 0.0)
+            do_log = last_log <= 0.0 or (now_mono - last_log) >= 5.0
+            if do_log:
+                _snapshot_stats["last_updating_log_mono"] = now_mono
+        if do_log:
+            print("[vecserve] 503 index_updating: %s" % str(exc)[:160], flush=True)
+    except Exception:
+        pass
 
 
 def _mark_snapshot_failed(cfg, base_sig, exc, idx=None, idx_valid=False):
@@ -1105,18 +1230,40 @@ def _acquire_fallback(idx, build_ms, deadline):
             "build_ms": float(build_ms or 0.0), "fallback_acquired": True}
 
 
-def _build_snapshot(vs, cfg, claimed_sig):
+def _build_snapshot(vs, cfg, claimed_sig, trigger=None, trim_before=False):
     """单飞持有者调用：S0→加载→S1→读 manifest/构建→S2，全部相等才发布。
 
     成功发布返回 state=miss；构建抛异常（含 MemoryError）且 idx 已通过校验时，
     记录该代际失败并返回 fallback（调用方仍会用同一份已验证数组跑旧 BM25）。
     写入中/混代（S 不相等）重试 3 次仍失败则抛 IndexUpdating，不发布半成品。
+    3.2.1：分配新索引前先 gc；构建前后采样 RSS/commit 写入 snapshot 统计，用于复盘
+    换代峰值。可选 service.snapshot_rebuild_trim=true 时才 EmptyWorkingSet：实测它只把
+    工作集页换出（RSS 变低但 commit 不降、重建变慢），默认不做，避免指标好看而实际没省。
     """
     t_build = time.perf_counter()
     base_sig = claimed_sig
     idx = None
     idx_valid = False
     last_exc = None
+    ws_before, _peak_before, commit_before = _mem_snapshot()
+    ws_after_load = None
+    ws_after = ws_before
+    commit_after = commit_before
+    seen_peak_mb = ws_before or 0.0
+    trimmed = False
+    # 先释放上一代快照释放后的空闲堆页，再开始加载新索引；否则旧页仍占着工作集，
+    # 新分配又叠上来，换代峰值会接近「稳态 + 整份新索引/新快照」。只做一次，重试不重复清。
+    try:
+        import gc
+        _state["stage"] = "snapshot_gc"
+        gc.collect()
+        allow_trim = bool(((cfg or {}).get("service") or {}).get("snapshot_rebuild_trim", False))
+        if trim_before and allow_trim:
+            _state["stage"] = "snapshot_trim"
+            _trim_working_set()
+            trimmed = True
+    except Exception:
+        pass
     # 每次尝试的中间产物都显式置空；尤其 S2 才发现换代时，旧 snap 不能随局部变量
     # 拖进下一轮构建，否则新快照与上一张快照叠加，工作集峰值会无谓翻倍。
     snap = None
@@ -1126,6 +1273,7 @@ def _build_snapshot(vs, cfg, claimed_sig):
         with _snapshot_cond:
             _snapshot["building"] = None
             _snapshot_cond.notify_all()
+        _state["stage"] = "idle"
 
     for _attempt in range(_SNAPSHOT_BUILD_ATTEMPTS):
         cur0 = _safe_index_sig(vs, cfg)
@@ -1139,11 +1287,15 @@ def _build_snapshot(vs, cfg, claimed_sig):
         snap = None
         manifest = None
         try:
+            _state["stage"] = "snapshot_load"
             try:
                 idx = vs.load_index(cfg, serving=True)
             except TypeError:
                 # 兼容只实现 load_index(cfg) 的测试替身/旧实现。
                 idx = vs.load_index(cfg)
+            ws_after_load, _p1, _c1 = _mem_snapshot()
+            if ws_after_load is not None:
+                seen_peak_mb = max(seen_peak_mb, ws_after_load)
             s1 = _safe_index_sig(vs, cfg)
             if s1 != base_sig:
                 last_exc = "load_changed"
@@ -1163,6 +1315,7 @@ def _build_snapshot(vs, cfg, claimed_sig):
                 manifest = None
                 time.sleep(0.08)
                 continue
+            _state["stage"] = "snapshot_build"
             snap = vs.SparseSnapshot(idx, manifest)
             s2 = _safe_index_sig(vs, cfg)
             if s2 != base_sig:
@@ -1174,6 +1327,9 @@ def _build_snapshot(vs, cfg, claimed_sig):
                 time.sleep(0.08)
                 continue
             build_ms = (time.perf_counter() - t_build) * 1000.0
+            ws_after, peak_after, commit_after = _mem_snapshot()
+            if ws_after is not None:
+                seen_peak_mb = max(seen_peak_mb, ws_after)
             # 快照已成为主检索路径：原始 tokens 字符串表只供旧 BM25 使用，发布后即释放。
             # 保留 meta/vectors 供稠密检索与命中组装；若下一代构建失败，_build_snapshot
             # 会重新 load_index 并用完整的已验证 idx 走回退（不会拿这里缺 ch 的 idx）。
@@ -1189,13 +1345,27 @@ def _build_snapshot(vs, cfg, claimed_sig):
                 pass
             with _snapshot_cond:
                 _snapshot.update(sig=base_sig, snap=snap, idx=idx, idx_sig=base_sig, building=None)
-                # 构建恢复：无论是否同一代际，失败计数与冷却都清零。
-                _snapshot_fail.update(sig=base_sig, count=0, until=0.0,
+                # 构建恢复：无论是否同一代际，失败计数/冷却/失败代际标记都清零。
+                # 复核二轮 L1：若保留 sig=base_sig，成功后的普通 warm 会被误当成“清冷却”。
+                _snapshot_fail.update(sig=None, count=0, until=0.0,
                                       last_error_type=None, last_error_at=None)
                 _snapshot_stats["build_count"] += 1
                 _snapshot_stats["miss_count"] += 1
                 _snapshot_stats["last_build_ms"] = int(round(build_ms))
+                _snapshot_stats.update(
+                    last_build_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    last_build_trigger=trigger or "unknown",
+                    last_build_rss_before_mb=ws_before,
+                    last_build_rss_after_load_mb=ws_after_load,
+                    last_build_rss_after_mb=ws_after,
+                    last_build_seen_peak_mb=round(seen_peak_mb, 1),
+                    last_build_peak_ws_mb=peak_after,
+                    last_build_commit_before_mb=commit_before,
+                    last_build_commit_after_mb=commit_after,
+                    last_build_trimmed=bool(trimmed),
+                )
                 _snapshot_cond.notify_all()
+            _state["stage"] = "idle"
             return {"snapshot": snap, "idx": idx, "state": "miss",
                     "build_ms": build_ms, "fallback_acquired": False}
         except Exception as exc:
@@ -1213,6 +1383,7 @@ def _build_snapshot(vs, cfg, claimed_sig):
             # 同一代际下构建失败：有已验证 idx 时进入回退并清理半成品；否则让 handler 按 500 处理。
             build_ms = (time.perf_counter() - t_build) * 1000.0
             _mark_snapshot_failed(cfg, base_sig, exc, idx=idx, idx_valid=idx_valid)
+            _state["stage"] = "idle"
             if idx_valid and idx is not None:
                 return {"snapshot": False, "idx": idx, "state": "fallback",
                         "build_ms": build_ms, "fallback_acquired": False}
@@ -1222,7 +1393,17 @@ def _build_snapshot(vs, cfg, claimed_sig):
     raise IndexUpdating("索引文件在写入或代际不一致（重试 3 次仍失败），请重试")
 
 
-def _snapshot_lookup(vs, cfg):
+def _release_snapshot_reader():
+    """3.2.1：HTTP 搜索读完快照后释放读者计数，唤醒等待排空的换代构建。"""
+    with _snapshot_cond:
+        cur = int(_snapshot.get("readers") or 0)
+        if cur > 0:
+            _snapshot["readers"] = cur - 1
+        if int(_snapshot.get("readers") or 0) <= 0:
+            _snapshot_cond.notify_all()
+
+
+def _snapshot_lookup(vs, cfg, trigger=None, reader=False):
     """取当前代际的只读快照；必要时单飞构建/回退旧 BM25。返回带 release 标记的结果。"""
     _snapshot_disk.update(vs=vs, cfg=cfg)
     deadline = time.monotonic() + max(0.1, _snap_win_sec(cfg, "snapshot_wait_sec", _SNAPSHOT_WAIT_DEFAULT_SEC))
@@ -1233,13 +1414,17 @@ def _snapshot_lookup(vs, cfg):
             # 索引写入者正在逐个原子替换四个文件：暂时缺文件是「更新中」，不是服务器内部错误。
             raise IndexUpdating("索引文件正在更新，请稍后重试")
         build = False
+        had_old = False
         fb_idx = None
         with _snapshot_cond:
             now = time.monotonic()
             if _snapshot.get("sig") == s0 and _snapshot.get("snap") is not None:
                 _snapshot_stats["hit_count"] += 1
+                if reader:
+                    _snapshot["readers"] = int(_snapshot.get("readers") or 0) + 1
                 return {"snapshot": _snapshot["snap"], "idx": _snapshot["idx"],
-                        "state": "hit", "build_ms": 0.0, "fallback_acquired": False}
+                        "state": "hit", "build_ms": 0.0, "fallback_acquired": False,
+                        "reader": bool(reader)}
             if _snapshot.get("building") is not None:
                 remain = deadline - now
                 if remain <= 0:
@@ -1255,19 +1440,43 @@ def _snapshot_lookup(vs, cfg):
             else:
                 _snapshot["building"] = s0
                 _snapshot["build_started"] = now
-                # 换代构建时先释放全局旧快照引用（在途读者各有局部变量，照常读完）；
-                # 否则新旧两代同时驻留，反复切换时 RSS 峰值会翻倍。
-                _snapshot.update(snap=None, sig=None, idx=None, idx_sig=None)
                 build = True
         if build:
-            res = _build_snapshot(vs, cfg, s0)
+            # 3.2.1：先等在途 HTTP 搜索读者读完旧快照，再释放全局旧引用并分配新索引。
+            # 否则并发首查时旧快照被读者局部变量拖住，新旧并存会把换代峰值推高数百 MB。
+            wait0 = time.monotonic()
+            wait_limit = _snap_win_sec(cfg, "snapshot_rebuild_reader_wait_sec", 2.0)
+            with _snapshot_cond:
+                while int(_snapshot.get("readers") or 0) > 0:
+                    left = wait_limit - (time.monotonic() - wait0)
+                    if left <= 0:
+                        break
+                    _snapshot_cond.wait(min(left, 0.05))
+                readers_left = int(_snapshot.get("readers") or 0)
+                waited_ms = (time.monotonic() - wait0) * 1000.0
+                had_old = bool(_snapshot.get("snap") is not None or _snapshot.get("idx") is not None)
+                # 现在没有（或已超时仍只剩极少数）读者；释放全局旧引用，旧快照随即释放。
+                # 注意不重置 readers：若超时仍有旧读者在跑，保留计数，等它们各自释放，
+                # 避免把之后新读者的计数误减掉。
+                _snapshot.update(snap=None, sig=None, idx=None, idx_sig=None)
+                _snapshot_stats["last_build_reader_wait_ms"] = int(round(waited_ms))
+                _snapshot_stats["last_build_readers_left"] = readers_left
+            trig = trigger or ("rebuild" if had_old else "cold")
+            try:
+                res = _build_snapshot(vs, cfg, s0, trigger=trig, trim_before=had_old)
+            finally:
+                _state["stage"] = "idle"
             if res.get("state") == "fallback":
                 return _acquire_fallback(res.get("idx"), res.get("build_ms"), deadline)
+            if reader and res.get("snapshot"):
+                with _snapshot_cond:
+                    _snapshot["readers"] = int(_snapshot.get("readers") or 0) + 1
+                res["reader"] = True
             return res
         return _acquire_fallback(fb_idx, 0.0, deadline)
 
 
-def _warm_snapshot_worker(cfg):
+def _warm_snapshot_worker(cfg, trigger="startup_warm"):
     """模型就绪后顺带预建当前索引快照；失败只记日志，不影响 /health 与模型就绪。"""
     try:
         wait_until = time.time() + float((cfg.get("service") or {}).get("start_timeout_sec") or 90)
@@ -1275,7 +1484,12 @@ def _warm_snapshot_worker(cfg):
             if time.time() > wait_until:
                 return
             time.sleep(0.25)
-        res = _snapshot_lookup(_vindex(), cfg)
+        try:
+            res = _snapshot_lookup(_vindex(), cfg, trigger=trigger)
+        except TypeError as _kw_err:
+            if "unexpected keyword argument" not in str(_kw_err):
+                raise
+            res = _snapshot_lookup(_vindex(), cfg)
         if res.get("fallback_acquired"):
             _fallback_sem.release()
         print("[vecserve] 检索快照预热完成 state=%s build_ms=%s"
@@ -1286,11 +1500,15 @@ def _warm_snapshot_worker(cfg):
 
 
 def _warm_snapshot_explicit(cfg):
-    """显式预热（POST /snapshot/warm）：若在失败冷却且当前无构建，允许用户主动提前重试。"""
+    """显式预热（POST /snapshot/warm）：若在失败冷却且当前无构建，允许用户主动提前重试。
+
+    3.2.1：速率闸门在 handler 里先判（重复清冷却返回 429）；此处保留首次/合法
+    清除行为，兼容既有设置页与回归测试。
+    """
     with _snapshot_cond:
         if _snapshot.get("building") is None:
             _snapshot_fail["until"] = 0.0
-    _warm_snapshot_worker(cfg)
+    _warm_snapshot_worker(cfg, trigger="api_warm")
 
 
 _vindex_mod = [None]
@@ -1327,6 +1545,110 @@ def auth_enabled(cfg):
     return v is not False and v is not None
 
 
+def _acl_harden_disabled():
+    return str(os.environ.get("VECTOR_MEMORY_SKIP_ACL_HARDEN") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _harden_acl_enabled(cfg):
+    """service.harden_acl 缺省开；只显式 false/0/no/off 关闭（测试或特殊部署可关）。"""
+    v = ((cfg or {}).get("service") or {}).get("harden_acl", True)
+    if isinstance(v, str):
+        return v.strip().lower() not in ("false", "0", "no", "off")
+    return v is not False
+
+
+# 3.2.1：常见宽主体（SID 与系统语言无关）。/remove:g 逐个撤销其显式授权，
+# /inheritance:r 撤销全部继承 ACE；不能枚举并撤销任意“自定义本地账户/组”的显式授权，
+# 因此 README 只承诺“移除继承与这些常见宽主体”，不承诺目录上没有其他自定义显式 ACE。
+_WIDE_ACL_SIDS = ("*S-1-1-0", "*S-1-5-2", "*S-1-5-3", "*S-1-5-4", "*S-1-5-6",
+                  "*S-1-5-7", "*S-1-5-11", "*S-1-5-19", "*S-1-5-20",
+                  "*S-1-5-32-545", "*S-1-5-32-546", "*S-1-15-2-1", "*S-1-15-2-2")
+
+
+def _acl_hardening_requested(cfg=None):
+    """env 总开关优先；给了 cfg 时同时尊重 service.harden_acl=false。"""
+    if _acl_harden_disabled():
+        return False
+    return cfg is None or _harden_acl_enabled(cfg)
+
+
+def _harden_private_acl(path, is_dir=False, timeout=None, cfg=None):
+    """3.2.1：收紧 token/数据目录 ACL（Windows icacls；POSIX chmod）。
+
+    为什么：os.chmod(0o600) 在 Windows 上不改 ACL；旧实现让 Authenticated Users /
+    Users（含本机沙箱账户）能直接读 service.token 和记忆索引。做法：
+      /inheritance:r 去掉从父目录继承的全部 ACE；
+      /grant:r 授予当前用户、SYSTEM、Administrators（SID 不受系统语言影响）；
+      /remove:g 撤销 _WIDE_ACL_SIDS 中常见宽主体的显式授权；
+      目录先收紧根，再让已有子对象 /reset 为只继承根的新 ACL：子对象上的全部显式 ACE
+      （包括自定义账户、显式收紧或 deny ACE）都会被替换为根继承集合，因此只应对专用
+      data_dir 使用；盘根与当前用户主目录会被拒绝，共享目录/含重解析点的目录由使用者避免。
+    不承诺撤销根目录上任意其他自定义本地账户/组的显式授权；失败不阻断服务，由调用方打 WARNING。
+    service.harden_acl=false 或 VECTOR_MEMORY_SKIP_ACL_HARDEN=1 时完全不改 ACL。
+    """
+    if not path or not os.path.exists(path):
+        return False
+    if not _acl_hardening_requested(cfg):
+        return False
+    if is_dir:
+        try:
+            norm = os.path.normcase(os.path.abspath(path))
+            _drive, tail = os.path.splitdrive(norm)
+            home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+            if not tail.strip("\\/") or norm == home:
+                return False
+        except Exception:
+            return False
+    if os.name != "nt":
+        try:
+            if is_dir:
+                for root, dirs, files in os.walk(path, followlinks=False):
+                    os.chmod(root, 0o700)
+                    for d in dirs:
+                        p = os.path.join(root, d)
+                        if not os.path.islink(p):
+                            os.chmod(p, 0o700)
+                    for f in files:
+                        p = os.path.join(root, f)
+                        if not os.path.islink(p):
+                            os.chmod(p, 0o600)
+            else:
+                os.chmod(path, 0o600)
+            return True
+        except Exception:
+            return False
+    try:
+        user = (str(os.environ.get("USERDOMAIN") or "") + "\\" + str(os.environ.get("USERNAME") or "")).strip("\\")
+        if not user:
+            import getpass
+            user = getpass.getuser()
+        if timeout is None:
+            timeout = 60.0 if is_dir else 20.0
+        perms = "(OI)(CI)(F)" if is_dir else "(F)"
+        icacls = shutil.which("icacls") or "icacls"
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        args = [icacls, path, "/inheritance:r", "/grant:r",
+                "*S-1-5-18:" + perms, "*S-1-5-32-544:" + perms, user + ":" + perms,
+                "/remove:g", *_WIDE_ACL_SIDS]
+        cp = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, creationflags=flags)
+        if cp.returncode != 0:
+            return False
+        if not is_dir:
+            return True
+        # 关键：不能把 /T 与 /grant:r 直接合用（实测会把子文件 ACL 清空导致当前用户也读不了）。
+        # 根已收紧后，让已有子对象 /reset 为“只继承根的新 ACL”：子目录/子文件上的显式宽 ACE
+        # 与自定义主体一并被替换为根继承来的安全集合，单条 icacls 递归完成。
+        try:
+            cp2 = subprocess.run([icacls, os.path.join(path, "*"), "/T", "/C", "/Q", "/reset"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 timeout=max(float(timeout), 60.0), creationflags=flags)
+            return cp2.returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+    except Exception:
+        return False
+
+
 def resolve_token(cfg):
     """返回 (token, source)。token 为空串 = 没拿到（放行并告警）。"""
     env = os.environ.get(TOKEN_ENV)
@@ -1341,6 +1663,8 @@ def resolve_token(cfg):
             with io.open(path, "r", encoding="utf-8") as f:
                 tok = (f.read() or "").strip()
             if tok:
+                if _acl_hardening_requested(cfg) and not _harden_private_acl(path, is_dir=False, cfg=cfg):
+                    print("[vecserve] WARNING token 文件 ACL 收紧未成功（继续使用现有权限）：%s" % path, flush=True)
                 return tok, "file"
         # 不存在（或内容为空）：生成一份。独占创建 → 两个实例同时启动不会互相覆盖。
         os.makedirs(data_dir, exist_ok=True)
@@ -1354,10 +1678,12 @@ def resolve_token(cfg):
         except FileExistsError:  # 别人先写了：用他写的那个
             with io.open(path, "r", encoding="utf-8") as f:
                 tok = (f.read() or "").strip()
-        try:  # Windows 上 chmod 不改 ACL，但 POSIX 上要尽力收紧到 0o600
+        try:  # POSIX 上 chmod 0o600；Windows 上由 _harden_private_acl 用 icacls 收紧
             os.chmod(path, 0o600)
         except Exception:
             pass
+        if _acl_hardening_requested(cfg) and not _harden_private_acl(path, is_dir=False, cfg=cfg):
+            print("[vecserve] WARNING token 文件 ACL 收紧未成功（继续使用现有权限）：%s" % path, flush=True)
         return tok or "", "file"
     except Exception as e:
         print("[vecserve] 读取 token 文件失败（%s: %s）" % (type(e).__name__, e), flush=True)
@@ -1386,6 +1712,15 @@ def setup_token_auth(cfg):
     path = os.path.join(str(cfg.get("data_dir") or ""), TOKEN_FILE_NAME)
     print("[vecserve] token 鉴权已开启（%s：%s），除 GET /health 外所有端点需 header %s"
           % (source, path if source == "file" else TOKEN_ENV, TOKEN_HEADER), flush=True)
+    # 3.2.1：启动时修复存量 ACL（token 文件在 resolve_token 里已收紧；这里顺手收紧
+    # data_dir 并让子文件继承，覆盖记忆索引/转录等同样敏感的数据）。env token 模式
+    # 不动数据目录；service.harden_acl=false 或 VECTOR_MEMORY_SKIP_ACL_HARDEN=1 可关闭。
+    data_dir = str(cfg.get("data_dir") or "").strip()
+    if source == "file" and data_dir and _acl_hardening_requested(cfg):
+        if _harden_private_acl(data_dir, is_dir=True, cfg=cfg):
+            print("[vecserve] 数据目录 ACL 已收紧（去除继承与常见宽主体显式授权，保留当前用户/SYSTEM/Administrators）：%s" % data_dir, flush=True)
+        else:
+            print("[vecserve] WARNING 数据目录 ACL 收紧未成功（继续启动，其他功能不受影响）：%s" % data_dir, flush=True)
     return True
 
 
@@ -1554,6 +1889,9 @@ def make_handler(cfg, server_holder):
                 ws, peak, commit = _mem_snapshot()
                 self._send({"calls": _state["calls"], "last_ms": _state["last_ms"],
                             "rss_mb": ws, "peak_ws_mb": peak, "commit_mb": commit, "dim": _state["dim"],
+                            "peak_ws_observed_mb": _state.get("peak_ws_tracked_mb") or peak,
+                            "peak_ws_observed_at": _state.get("peak_ws_observed_at"),
+                            "peak_ws_observed_stage": _state.get("peak_ws_observed_stage"),
                             "embed_ready": _state["embed"] is not None, "rerank_ready": _state["rerank"] is not None,
                             "unload_count": _state.get("unload_count") or 0,
                             "last_unload_at": _state.get("last_unload_at"),
@@ -1574,6 +1912,7 @@ def make_handler(cfg, server_holder):
                 return
             if not self._auth_guard():
                 return
+            t_req0 = time.perf_counter()
             try:
                 body = self._body()
                 t = time.time()
@@ -1593,9 +1932,50 @@ def make_handler(cfg, server_holder):
                     # 只触发后台预热，不在 HTTP 请求里阻塞完整构建（接口返回 202）。
                     if _state["embed"] is None:
                         raise IndexUpdating("模型尚未就绪，暂时不能预热检索快照")
-                    threading.Thread(target=_warm_snapshot_explicit, args=(cfg,),
-                                     name="vec-snapshot-warm", daemon=True).start()
-                    self._send({"ok": True, "started": True, "snapshot": _snapshot_public_stats(cfg)}, 202)
+                    now_mono = time.monotonic()
+                    now_wall = datetime.now().astimezone().isoformat(timespec="seconds")
+                    cur_sig = _safe_index_sig(_vindex(), cfg)
+                    started = True
+                    reject_sec = None
+                    with _snapshot_cond:
+                        if _snapshot.get("building") is not None:
+                            # 已有单飞构建在跑：不再起新线程空等/重复触发。
+                            started = False
+                        else:
+                            # 复核低-1：只要存在失败标记（冷却中/自然过期/旧代际），
+                            # 这次显式 warm 都算一次“清冷却”并记 last_cooldown_clear_mono。
+                            # 这样自然过期后马上又失败时，下一次在 30 秒内会被 429，
+                            # 不能借“过期”连续放行两次昂贵重建。无失败记录的普通预热不受此限。
+                            fail_until = float(_snapshot_fail.get("until") or 0.0)
+                            fail_sig = _snapshot_fail.get("sig")
+                            fail_count = int(_snapshot_fail.get("count") or 0)
+                            # 旧代际的失败冷却不拦新代际（cur_sig 已知且不同则忽略旧标记）。
+                            # L1：只认真正的失败记录（count>0 或 until>0）；成功后 count/until/sig 均清零。
+                            has_fail_marker = ((fail_count > 0) or (fail_until > 0.0)) and (cur_sig is None or fail_sig == cur_sig)
+                            if has_fail_marker:
+                                gap = _snap_win_sec(cfg, "snapshot_warm_cooldown_clear_min_sec", 30.0)
+                                last_clear = float(_warm_gate.get("last_cooldown_clear_mono") or 0.0)
+                                if gap > 0 and last_clear > 0 and (now_mono - last_clear) < gap:
+                                    _warm_gate["reject_count"] = int(_warm_gate.get("reject_count") or 0) + 1
+                                    _warm_gate["last_reject_at"] = now_wall
+                                    _warm_gate["last_reject_mono_ts"] = now_mono
+                                    reject_sec = gap - (now_mono - last_clear)
+                                    started = False
+                                else:
+                                    _warm_gate["last_cooldown_clear_mono"] = now_mono
+                                    _warm_gate["last_cooldown_clear_at"] = now_wall
+                                    _warm_gate["clear_count"] = int(_warm_gate.get("clear_count") or 0) + 1
+                    if reject_sec is not None:
+                        self._send({"ok": False, "started": False, "code": "warm_rate_limited",
+                                    "error": "检索快照预热请求过于频繁，请稍后重试",
+                                    "retry_after_ms": int(max(0.0, reject_sec) * 1000),
+                                    "snapshot": _snapshot_public_stats(cfg)}, 429)
+                    else:
+                        if started:
+                            threading.Thread(target=_warm_snapshot_explicit, args=(cfg,),
+                                             name="vec-snapshot-warm", daemon=True).start()
+                        self._send({"ok": True, "started": bool(started),
+                                    "snapshot": _snapshot_public_stats(cfg)}, 202)
                 elif self.path.startswith("/search"):
                     # 常驻进程内直接检索：快照缓存/单飞构建只在这里接线，打分与融合复用 vindex.search。
                     t_req = time.perf_counter()
@@ -1605,7 +1985,13 @@ def make_handler(cfg, server_holder):
                         srcs = [x for x in srcs.split(",") if x]
                     look = None
                     try:
-                        look = _snapshot_lookup(vs, cfg)
+                        try:
+                            look = _snapshot_lookup(vs, cfg, trigger="search", reader=True)
+                        except TypeError as _kw_err:
+                            # 兼容旧签名测试替身/旧实现（只接受 (vs, cfg)）：不吞真实内部 TypeError。
+                            if "unexpected keyword argument" not in str(_kw_err):
+                                raise
+                            look = _snapshot_lookup(vs, cfg)
                         res = vs.search(cfg, str(body.get("query") or ""),
                                         k=body.get("k"),
                                         use_rerank=body.get("rerank"),
@@ -1617,6 +2003,8 @@ def make_handler(cfg, server_holder):
                     finally:
                         if look is not None and look.get("fallback_acquired"):
                             _fallback_sem.release()
+                        if look is not None and look.get("reader"):
+                            _release_snapshot_reader()
                     total_ms = int(round((time.perf_counter() - t_req) * 1000))
                     _state["calls"] += 1; _state["last_ms"] = total_ms
                     # vindex.search 返回 (hits, info) 元组
@@ -1666,6 +2054,7 @@ def make_handler(cfg, server_holder):
                 self.close_connection = True
                 self._send({"error": str(e)}, 413)
             except IndexUpdating as e:
+                _record_snapshot_updating(e, (time.perf_counter() - t_req0) * 1000.0)
                 self._send({"error": str(e), "code": "index_updating", "retryable": True}, 503)
             except Exception as e:
                 self._send({"error": "%s: %s" % (type(e).__name__, e)}, 500)

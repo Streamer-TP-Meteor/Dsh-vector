@@ -220,7 +220,8 @@ export function registerVectorMemoryTools(tools, log = () => {}, runtime = null)
       // 逐源索引（单个源失败不连坐），底层仍是 jobs 的单飞队列（PY-01/STB-01 的串行保护不动）。
       // F5：这里不再有「调度层不可用」的降级分支——startIndexTask 是静态 import 的，
       // 不存在动态导入失败的可能；留着只会变成永不触发的死代码。
-      const started = startIndexTask(config, { force, label })
+      // 3.2.1：索引成功后主动预热快照；任务内等待到 ready 后再返回，避免紧接着的检索首查 503。
+      const started = startIndexTask(config, { force, label, warmAfterIndex: true })
       if (!started.ok) {
         log(`vmemory_index 排队失败：${started.error}`)
         return { ok: false, busy: started.code !== 'no_matching_source', error: lastLine(started.error) }

@@ -1582,8 +1582,48 @@ function etaText({ doneSources, totalSources, doneChunks = 0, knownChunks = 0, s
  * - S2-10：逐源前先做空增量预筛，零变化的源不起子进程；预筛失败一律照旧跑。
  * - 返回 { ok:true, job, done, mode } 或 { ok:false, error, job }（job 是撞车时正在跑的那个任务）。
  * - afterRun 在任务体内、返回结果前调用（给 routes 复用「索引后回收服务内存」）。
+ * - 3.2.1：warmAfterIndex=true 时，在 afterRun 之后（仍在本任务内）对已运行的服务
+ *   主动预热检索快照，避免索引换代后首查遇到 503；服务未运行/模型未就绪则跳过，
+ *   预热失败也只记日志、不影响索引成功。测试可注入 warmAfterIndexImpl。
  */
-export function startIndexTask(config, { force = false, only = null, files = null, label = null, buildIndexImpl = null, afterRun = null, scope = 'manual', reason = null, scanImpl = null, heartbeatMs = HEARTBEAT_MS } = {}) {
+function hasExplicitServicePort(config) {
+  // readConfig() 会补默认 8479；它用不可枚举的 __explicitServicePort 记录“原文件是否显式写了端口”。
+  // 有该标记时以标记为准（缺失端口 => false），手工构造且无标记的 config 才退回数值检查。
+  if (config && Object.prototype.hasOwnProperty.call(config, '__explicitServicePort')) {
+    return config.__explicitServicePort === true
+  }
+  const port = Number(config?.service?.port)
+  return Number.isFinite(port) && port > 0
+}
+
+export async function warmAfterIndexSnapshot(config, { log = () => {}, signal = null, healthFn = health, warmFn = warmSnapshot } = {}) {
+  // 安全闸：没有显式配置 service.port 时绝不探测（engine 默认 8479 是生产端口，
+  // 测试夹具/缺省配置可能误连生产服务）；自动预热只对明确配置的服务生效。
+  if (!hasExplicitServicePort(config)) return { ok: true, skipped: true, reason: 'no_explicit_port' }
+  let current = null
+  try {
+    current = await healthFn(config)
+  } catch {
+    current = null
+  }
+  // 只对已经运行且模型就绪的服务预热；不在索引后拉起新服务（自动索引不应偷偷启动 2GB 模型）。
+  if (!current || !current.embed) return { ok: true, skipped: true, reason: 'service_not_ready' }
+  const snapTimeoutMs = Math.max(30000, Number(config?.service?.start_timeout_sec || 90) * 1000)
+  try {
+    const ready = await warmFn(config, { timeoutMs: snapTimeoutMs, signal })
+    if (!ready.ok) {
+      return { ok: false, error: ready.error || '检索快照预热失败', snapshot: ready.snapshot || null, launched: Boolean(ready.launched) }
+    }
+    if (ready.legacy) return { ok: true, legacy: true, skipped: true }
+    log('检索快照已预热就绪：build_ms=' + (ready.snapshot?.last_build_ms ?? 0) + ' trigger=' + (ready.snapshot?.last_build_trigger || 'after_index'))
+    return { ok: true, legacy: false, snapshot: ready.snapshot || null, launched: Boolean(ready.launched) }
+  } catch (error) {
+    if (signal?.aborted) return { ok: false, cancelled: true, error: '已取消' }
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+export function startIndexTask(config, { force = false, only = null, files = null, label = null, buildIndexImpl = null, afterRun = null, warmAfterIndex = false, warmAfterIndexImpl = null, scope = 'manual', reason = null, scanImpl = null, heartbeatMs = HEARTBEAT_MS } = {}) {
   const indexCfg = config?.index || {}
   const fileList = Array.isArray(files) ? files.map((item) => String(item)).filter(Boolean) : files ? [String(files)] : []
   // 全量重建必须整体一次：逐源 --force 会把其它源的向量清掉（vindex.py 的 force 先清空旧索引）。
@@ -1801,6 +1841,27 @@ export function startIndexTask(config, { force = false, only = null, files = nul
         }
         if (typeof afterRun === 'function') {
           await afterRun({ config, job, log: jobLog, signal, result })
+        }
+        // 复核二轮 L3：取消发生在 afterRun 期间/进入预热前也要如实取消；不能直接跳过预热块后
+        // 正常 return 让 jobs.js 记为 done。
+        if (signal?.aborted) throw new Error('已取消')
+        if (warmAfterIndex) {
+          let warmed = null
+          let warmFailure = null
+          try {
+            const warmFn = typeof warmAfterIndexImpl === 'function' ? warmAfterIndexImpl : warmAfterIndexSnapshot
+            warmed = await warmFn(config, { log: jobLog, signal })
+          } catch (error) {
+            warmFailure = error
+          }
+          // 复核低-2：索引主体已完成，但用户在“等预热”阶段取消时任务必须如实标 cancelled，
+          // 不能因预热帮助函数吞掉取消而把任务记成 done。这里抛出让 jobs.js 统一置 cancelled。
+          if (signal?.aborted || (warmed && warmed.cancelled)) throw new Error('已取消')
+          if (warmFailure) {
+            jobLog('索引已完成，但检索快照预热异常（不影响索引结果）：' + (warmFailure instanceof Error ? warmFailure.message : String(warmFailure)))
+          } else if (warmed && warmed.ok === false) {
+            jobLog('索引已完成，但检索快照预热未成功（不影响索引结果）：' + (warmed.error || '未知原因'))
+          }
         }
         return result
       } catch (error) {
@@ -2159,6 +2220,8 @@ export function createSupervisor({
       scope,
       reason,
       buildIndexImpl,
+      warmAfterIndex: healthImpl === health && hasExplicitServicePort(config),
+      warmAfterIndexImpl: warmAfterIndexSnapshot,
     })
     if (!startedTask.ok) return { ok: false, error: startedTask.error }
     pendingIndex = null
@@ -2247,6 +2310,8 @@ export function createSupervisor({
       scope: 'project',
       reason: '项目自动索引',
       buildIndexImpl,
+      warmAfterIndex: healthImpl === health && hasExplicitServicePort(config),
+      warmAfterIndexImpl: warmAfterIndexSnapshot,
     })
     if (!started.ok) return { ...decided, ok: false, code: started.code || 'busy', error: started.error, started }
     pendingIndex = null

@@ -2,6 +2,25 @@
 
 版本号规则（3.0.0 起）：`<插件代>.<代内批次>.<修订>`——`3` = 插件第 3 代（`2.x` 是上一个已发布代），中段是代内第几次交付批次，末段是批内修订；DSH 兼容不进版本号，以 `package.json` 的 `engines.dsh`（只写下限）与 `dshCompat.verifiedOn`（实测宿主）为准。开发线与发布线只保留一条，版本号单调递增。
 
+## 3.2.1 — 2026-12-26
+
+## 修复与改进
+
+- **索引完成后主动预热检索快照**：设置页/项目索引路由、`vmemory_index` 工具、后台启动/定时/项目自动索引成功后，任务内探测已运行服务并把快照预建到当前代际 `ready`，把「索引更新后首查才触发重建、并发首查 503」的窗口前移。`readConfig()` 合并默认值前会记录原文件是否显式写了 `service.port`：缺失时即使默认端口 8479 正在运行也安全跳过，不拉起服务；模型未就绪跳过；普通预热失败只记日志不影响索引；等预热期间用户取消任务则如实标为 `cancelled`，不记为 `done`。
+- **并发换代重建先排空在途读者**：服务端为 HTTP 搜索的快照读取计数；换代构建先等在途搜索读完旧快照（默认最多 2 秒，`service.snapshot_rebuild_reader_wait_sec`），再释放旧引用并分配新索引，避免旧快照被在途查询拖住、与新索引/新快照同时驻留。隔离 6 路并发 A/B（生产索引 58,417 块只读副本 + 真实 Qwen3-Embedding-0.6B）：3.2.0 峰值工作集 2682.6 MB、commit 3661.6 MB、ready 21.18 s，一条并发查询被拖到 21.38 s；3.2.1 峰值 2195.8 MB（**-486.8 MB / -18.1%**）、commit 3173.9 MB（-487.7 MB）、ready 15.46 s（先等读者 578 ms），同批并发查询最长 0.85 s。无并发单飞重建两者约 2.18–2.19 GB 基本持平（单线程 ready 12.81→15.16 s，n=1，原因未定位，不宣称更快）。
+- **查询嵌入优先，文档/重排分片间协作让出**：常驻单推理 worker 改用（优先级, 序号）小顶堆：`query` 嵌入优先级 0，文档嵌入/重排等普通任务 10，同级 FIFO；文档嵌入每片默认最多 4 条（`service.infer_doc_slice_texts` 1–32 可调），片间先执行已排队查询，重排每批评分前同样让出；每次让出最多 8 条或 1 秒，防止持续查询把普通任务饿死。仍在同一个常驻推理线程内执行，不新增 PyTorch 线程；外层文档/重排的 `infer_ms` 会计入嵌套查询耗时（仅诊断口径，查询自身计时准确）。真实模型排队 A/B（n=1，平均约 294 字符文档）：单个 32 文档请求执行期间到达的查询 12.03→0.27 s；8 路文档积压时 6 条并发查询总墙钟 17.97→1.30 s、单条最长 17.61→0.94 s；积压的 8 个文档请求全部完成。未改 2 秒召回超时/重试预算。
+- **构建内存/峰值打点**：`/stats.snapshot` 新增 `last_build_at`、`last_build_trigger`、构建前后与加载后 RSS、commit、`last_build_seen_peak_mb`、`last_build_reader_wait_ms`、`last_build_readers_left`、`last_build_trimmed`；`/stats` 顶层新增 `peak_ws_observed_mb/at/stage`；`/health` 键集与 3.1/3.2.0 严格一致。默认不调用 `EmptyWorkingSet` 预清（实测只换出工作集、commit 不降且构建变慢）；仅保留 `service.snapshot_rebuild_trim=true` 可选开关。
+- **预热端点防刷与可观测**：`POST /snapshot/warm` 在已有构建时返回 `202 {started:false}` 不另起线程；有真实失败记录（count>0 或冷却 until>0，且同代际）时，接受 warm 会记录清除时间，30 秒内重复清除返回 `429 {code:"warm_rate_limited", retry_after_ms}`（`service.snapshot_warm_cooldown_clear_min_sec` 可调），首次合法显式重试仍 202；自然过期后再失败同样受限；旧代际冷却不阻塞新代际；成功构建后清空失败计数/冷却/失败代际标记，无失败记录的普通连续 warm 都返回 202（不误限流）。`/stats.snapshot` 新增 `warm_reject_count`、`cooldown_clears`、`updating_count`、`last_updating_at`、`last_updating_reason`（固定提示，绝不含 query/token）、`last_updating_ms`；`last_error_type` 仍只表示真实构建失败。
+- **Windows ACL 收紧**：启动时用 `icacls` 收紧 `service.token` 与数据目录：去掉继承 ACE，授予当前用户/SYSTEM/Administrators；数据目录先收紧根，再让已有子对象 `/reset` 为只继承根的新 ACL：子对象上的全部显式 ACE（含自定义账户、显式收紧或 deny ACE）都会被替换为根继承集合，因此只应对专用数据目录使用；代码拒绝盘根与当前用户主目录，共享目录/重解析点由使用者避免。根上同时移除 Everyone、Authenticated Users、Builtin Users、Guests、Anonymous、INTERACTIVE/NETWORK/SERVICE/LOCAL SERVICE/NETWORK SERVICE、ALL APPLICATION/RESTRICTED PACKAGES 的显式授权。不承诺撤销根目录上任意其他自定义本地账户/组的显式授权；加固失败会打 WARNING 但不阻断启动。`service.harden_acl=false` 或 `VECTOR_MEMORY_SKIP_ACL_HARDEN=1` 会同时关闭 token 与数据目录收紧（Windows ACL 与 POSIX chmod）。插件开发树、规范引擎源目录与 dist 底稿的 `.gitignore` 包含 `service.token`（npm 发布包不含 `.gitignore`）。
+- **测试**：修复 `vm320-engine-unit` 在插件主检出运行时的自指守卫（仍拒绝测试根落在生产路径，允许测试自身检出的 engine 且不写 pycache）；`vm321-regressions` 专项回归扩展到 45 条，新增 ACL 关闭开关/递归子对象/LOCAL SERVICE/盘根与主目录护栏、自然过期与成功后不误限流边角、真实 `readConfig` 显式端口闸、预热阶段取消状态、查询优先队列与协作让出断言。
+
+## 兼容与限制
+
+- 索引格式、检索算法与默认检索/召回参数不变；JS 与 Python 端需同版本升级后重启常驻服务才能生效。`/health` 键集保持不变，旧客户端可继续使用。
+- 自动召回未改 2 秒超时/重试预算；排队导致的延迟已实测降至 0.94 秒以内，但模型冷加载本身、单条/并发推理算力本身超预算或系统整体高负载时仍可能超时，需继续观察 `vmemory_status.recall` 的 `errors/injections`。
+- 生产 3.2.0 历史峰值 2795.3 MB 的精确归因无法回放（日志显示期间多次加载过重排模型）；升级后由新增峰值/构建打点字段持续记录。
+- 历史隔离基准与排队基准均为本机临时副本/动态端口单轮测量（n=1），不外推到其他 CPU、索引规模或文档长度。
+
 ## 3.2.0 — 2026-12-25
 
 ## 性能与体验

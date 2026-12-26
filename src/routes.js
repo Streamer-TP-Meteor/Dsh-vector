@@ -272,6 +272,8 @@ export function makeRoutes({
       force,
       only,
       label: force ? '全量重建索引' : '增量索引',
+      // 3.2.1：索引成功后主动预热检索快照，尽量消除换代后首查 503 的窗口。
+      warmAfterIndex: true,
       afterRun: async ({ log: jobLog, result }) => {
         try {
           // 索引后按需重启服务回收内存：仍在任务体内，进度照旧写进任务日志
@@ -381,6 +383,7 @@ export function makeRoutes({
         force: false,
         only: name ? [name] : undefined,
         label: name ? `索引项目 ${name}` : '索引全部源',
+        warmAfterIndex: true,
       })
       // F3：源不存在 / 已被禁用时给 400，别起一个必然 failed 的任务
       if (!started.ok && started.code === 'no_matching_source') throw badRequest(started.error)
