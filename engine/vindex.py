@@ -621,7 +621,7 @@ class _ServiceLease(object):
         return self
 
 
-def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None, detail=None):
+def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None, detail=None, bulk=False):
     """kind: query | document。返回 float32 [n, dim]（已 L2 归一化）。
 
     sink: 可选回调 sink(part_texts, part_vecs)，每批算完立刻回调一次。
@@ -641,7 +641,12 @@ def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0,
     for i in range(0, len(texts), batch):
         part = texts[i:i + batch]
         # SVC-③：断连/超时/URLError 走统一重试（服务被宿主退出杀掉也能自愈继续）
-        r = _post_retry(cfg, url, {"texts": part, "kind": kind}, attempts=attempts,
+        payload = {"texts": part, "kind": kind}
+        if bulk:
+            # 批量建索引：告知服务端按完整批 encode；逐 4 条切片让 32 条请求变成 8 次编码，
+            # 本机实测索引吞吐大幅下降（3.2.1 紧急修复）。交互文档嵌入仍走默认切片。
+            payload["bulk"] = True
+        r = _post_retry(cfg, url, payload, attempts=attempts,
                         verbose=verbose, what="embed")
         vecs = r.get("vectors")
         if not isinstance(vecs, list) or len(vecs) != len(part):
@@ -3703,7 +3708,7 @@ def build_index(cfg, force=False, verbose=True, only=None, files=None, reembed=F
         try:
             vecs = embed_texts(cfg, need, kind="document", verbose=verbose,
                                sink=(jr.append if jr is not None else None),
-                               reused=stats["reused"], t_start=t0)
+                               reused=stats["reused"], t_start=t0, bulk=True)
         finally:
             lease.release()
             _restore_watch_after_index(cfg)

@@ -39,7 +39,7 @@
     "dsh": ">=0.2.2-rc.0",
     "node": "^22.19.0 || >=24.0.0"
   },
-  "releaseDate": "2026-12-26",
+  "releaseDate": "2026-12-27",
   "dshCompat": {
     "verifiedOn": "0.3.0-rc.5",
     "note": "Only a floor is declared: newer DSH releases are never blocked. The plugin degrades gracefully instead of refusing to load."

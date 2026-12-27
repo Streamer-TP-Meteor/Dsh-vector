@@ -519,7 +519,7 @@ def _cap_texts(m, texts, cap):
     return out, len(over)
 
 
-def _embed_inline(cfg, texts, kind):
+def _embed_inline(cfg, texts, kind, bulk=False):
     """真正干活的函数：只在常驻 worker 线程里被调用（torch 线程池因此只长一份）。
 
     SVC-①/⑤：按 token 预算分批（不再死切条数），单条超长先截断；两件事都留日志。
@@ -552,7 +552,7 @@ def _embed_inline(cfg, texts, kind):
     # 3.2.1：真实模型实测一次 encode 32 条文档 ≈ 12 秒；仅在任务之间排优先级仍会让
     # 恰好排在后面的自动召回等完整个 12 秒。文档批在 encode 分片间协作让出，默认每片
     # 最多 4 条（service.infer_doc_slice_texts=1..32 可调；查嵌入本身不再切片）。
-    if kind != "query":
+    if kind != "query" and not bulk:
         try:
             slice_n = int((cfg.get("service") or {}).get("infer_doc_slice_texts", 4))
         except (TypeError, ValueError):
@@ -584,14 +584,14 @@ def _embed_inline(cfg, texts, kind):
     return np.vstack(out)
 
 
-def do_embed(cfg, texts, kind):
+def do_embed(cfg, texts, kind, bulk=False):
     """handler 侧入口：只入队 + 等结果，推理在常驻 worker 线程完成（协议不变）。
 
     返回 (vectors, queue_ms, infer_ms)。
     """
     _state["active"] = int(_state.get("active") or 0) + 1
     try:
-        return _timed_in_worker(_embed_inline, cfg, texts, kind, timeout=_req_timeout(cfg),
+        return _timed_in_worker(_embed_inline, cfg, texts, kind, bulk=bulk, timeout=_req_timeout(cfg),
                                 _priority=_PRIORITY_QUERY if kind == "query" else _PRIORITY_NORMAL)
     finally:
         _state["active"] = max(0, int(_state.get("active") or 0) - 1)
@@ -1918,7 +1918,12 @@ def make_handler(cfg, server_holder):
                 t = time.time()
                 _state["last_req_at"] = t
                 if self.path.startswith("/embed"):
-                    v, q_ms, i_ms = do_embed(cfg, body.get("texts", []), body.get("kind", "document"))
+                    # 3.2.1 紧急修复：索引 CLI 的批量请求带 bulk=true，跳过分片恢复批量编码吞吐；
+                    # 未带该字段的旧请求保持原签名与行为（兼容已有测试替身/旧客户端）。
+                    if body.get("bulk") is True:
+                        v, q_ms, i_ms = do_embed(cfg, body.get("texts", []), body.get("kind", "document"), bulk=True)
+                    else:
+                        v, q_ms, i_ms = do_embed(cfg, body.get("texts", []), body.get("kind", "document"))
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
                     self._send({"vectors": v.tolist(), "dim": int(v.shape[1]) if v.size else 0,
