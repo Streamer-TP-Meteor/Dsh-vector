@@ -4,9 +4,7 @@
 
 ## 3.3.0 — 2026-12-27
 
-## 3.3.0 — 2026-12-27
-
-基线：本机 3.2.1（6066751）；最终候选提交 `da29803`（父 `a56bd4f`）。本版为独立候选，解决云端资料包实证的宿主兼容、空索引预热、文件链接越界、HTTP 健壮性与跨平台可观测问题，并同步 3.2.1 生产 bulk 索引热修；不移植 Opt 的 SWR/代际目录，不回退 3.2.1 已验收修复。2026-12-27 15:07 已在本机现役完成本地升级与真机验证：插件 main `da29803`、规范引擎 `783b66b`、服务 PID 10804；未 push、未同步 dist、未发布线上；详见 `deployment/20261227-local-upgrade/DEPLOYMENT.md`。
+基线：本机 3.2.1（6066751）；最终候选提交 `da29803`（父 `a56bd4f`）。本版为独立候选，解决云端资料包实证的宿主兼容、空索引预热、文件链接越界、HTTP 健壮性与跨平台可观测问题，并同步 3.2.1 生产 bulk 索引热修；不移植 Opt 的 SWR/代际目录，不回退 3.2.1 已验收修复。2026-12-27 15:07 已在本机现役完成本地升级与真机验证：规范引擎 `783b66b`、服务 PID 10804。2026-12-27 15:24 已以 GitHub 预发布预览 `v3.3.0-pre` 发布（分支 `preview/v3.3.0-pre`，`main` 未动）；功能代码与验收提交为 `da29803`，随后仅精简了 README（候选 `58e3641`、发布提交 `3d61083`）。
 
 ### 修复
 - 批量索引嵌入（同步 3.2.1 生产 bulk 热修 `136c087`）：`vindex.embed_texts(..., bulk=False)` 新增可选 `bulk`，为真时 `/embed` body 带 `bulk:true`；`build_index` 调用点传 `bulk=True`，查询 `search` 调用不传；`vecserve._embed_inline` 仅当 `kind != 'query' and not bulk` 时按 `infer_doc_slice_texts` 切片，bulk 请求整批 encode；`do_embed` 透传 `bulk` 与优先级；`/embed` 路由仅在 `body.get('bulk') is True` 时传 `bulk=True`，其余保持旧三参形状/兼容，类型校验与鉴权不变。
@@ -29,7 +27,7 @@
 - 未做 SWR、gen/commit 代际目录、根目录多文件原子切换、无端口守卫的自动预热；不改 ACL/算法/默认超时，不宣称全面性能提升（bulk 热修仅恢复批量索引整批编码）。
 - Linux/macOS 仅纯解析/模拟测试未实机；真实 DSH 宿主端到端 `compaction/end` 未启动宿主验证；Windows 实机。
 - 云电脑回信核对：Opt 是 preview/v3.2.1-opt 本地分支，已撤回“系统性性能升级”口径；JS 层 `engine.js` 对非数组 `srcs` 仍 `Array.isArray(srcs)` 静默丢弃，是本版已知边界（本轮未改）；歧义 label CLI traceback 属诊断体验边界。
-- 已在本机现役完成本地升级（2026-12-27 15:07，见 `deployment/20261227-local-upgrade/DEPLOYMENT.md`）；仍未 push、未同步 dist、未发布线上。
+- 2026-12-27 15:07 已在本机现役完成本地升级（见 `deployment/20261227-local-upgrade/DEPLOYMENT.md`）；当日已以 GitHub 预发布预览 `v3.3.0-pre` 发布，`main` 未动。
 
 ## 3.2.1 — 2026-12-26
 
