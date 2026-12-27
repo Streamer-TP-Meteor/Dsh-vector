@@ -2,6 +2,35 @@
 
 版本号规则（3.0.0 起）：`<插件代>.<代内批次>.<修订>`——`3` = 插件第 3 代（`2.x` 是上一个已发布代），中段是代内第几次交付批次，末段是批内修订；DSH 兼容不进版本号，以 `package.json` 的 `engines.dsh`（只写下限）与 `dshCompat.verifiedOn`（实测宿主）为准。开发线与发布线只保留一条，版本号单调递增。
 
+## 3.3.0 — 2026-12-27
+
+## 3.3.0 — 2026-12-27
+
+基线：本机 3.2.1（6066751）；最终候选提交 `da29803`（父 `a56bd4f`）。本版为独立候选，解决云端资料包实证的宿主兼容、空索引预热、文件链接越界、HTTP 健壮性与跨平台可观测问题，并同步 3.2.1 生产 bulk 索引热修；不移植 Opt 的 SWR/代际目录，不回退 3.2.1 已验收修复。2026-12-27 15:07 已在本机现役完成本地升级与真机验证：插件 main `da29803`、规范引擎 `783b66b`、服务 PID 10804；未 push、未同步 dist、未发布线上；详见 `deployment/20261227-local-upgrade/DEPLOYMENT.md`。
+
+### 修复
+- 批量索引嵌入（同步 3.2.1 生产 bulk 热修 `136c087`）：`vindex.embed_texts(..., bulk=False)` 新增可选 `bulk`，为真时 `/embed` body 带 `bulk:true`；`build_index` 调用点传 `bulk=True`，查询 `search` 调用不传；`vecserve._embed_inline` 仅当 `kind != 'query' and not bulk` 时按 `infer_doc_slice_texts` 切片，bulk 请求整批 encode；`do_embed` 透传 `bulk` 与优先级；`/embed` 路由仅在 `body.get('bulk') is True` 时传 `bulk=True`，其余保持旧三参形状/兼容，类型校验与鉴权不变。
+- 源级排除目录说明：`exclude_dirs` 为源级配置（`project_sources[].exclude_dirs`/`sources[].exclude_dirs`）；`project_index.exclude_dirs` 仅用于自动登记前 `surveyDirectory` 内容量估算，不排除已登记源。仅补模板/配置注释/README，不写成代码默认。
+- 空索引终态：四件套全无时 `/snapshot/warm`、`/search` 返回 HTTP 409 `no_index/retryable:false`（固定中文说明），不建线程、不清冷却、不加载索引/模型；部分缺失仍 503 `index_updating`。客户端 `warmSnapshot` 快速失败（0/1 次 POST，无轮询/CLI 回退），`search` 遇 no_index 明确报错且不回退 CLI。`/stats.snapshot` 增 `missing_index` 与 no_index 计数/时间/固定原因；启动预热空索引一行普通日志退出；`/health` 键集不变。
+- `session/event` 双参兼容：真实 `(session,event)`、旧 `{session,event}` 单对象、mock 直接事件对象三种形态；仅无 `data.error` 的 `compaction/end` 清理召回与卡片缓存。
+- 文件链接边界：正文、digest 文件卡、目录卡扫描对每个候选文件 `realpath+normcase` 后须落在所属源 root 内；越界链接跳过不读不进索引/元数据，根内合法链接与既有目录链接剪枝保留。
+- CLI 配置隔离：显式 `configPath` 字段 > `readConfig/writeConfig` 记住的路径 > 纯内存 cfg 的脱敏临时 JSON > 无 cfg 默认；临时文件仅含 `DEFAULTS` 顶层字段、递归剔除 token/secret/password/authorization/cookie/private key/api key 等敏感键，POSIX 0600，所有退出/超时/取消/异常路径清理。`stopServiceSync({cfg})` 同步支持。`writeConfig` 对已关联配置对象写回原路径，防止切换 `DSH_HOME` 后旧对象写错 profile。
+- `DSH_HOME`：自定义位置严格隔离配置/默认数据/自动归档默认会话目录（`<DSH_HOME>/sessions`），不读真实 `~/.dsh` legacy；未设或显式等于默认 `~/.dsh` 保持旧布局（legacy 候选、`data_dir` 接续、旧默认数据目录），运行期动态读取。
+- 源过滤：`src/srcs` 非法类型 ValueError/HTTP 400 固定话术、不提前加载或嵌入；支持 canonical name、唯一 id、唯一 label，歧义明确报错，未知源零命中；配置别名解析不到可按 meta 字面兜底；带首尾空格的源 name/label 同时兼容旧 meta 原始字面值且不跨源泄漏。空值 `None/''/[]/src=''` 仍不过滤（兼容保留），纯空白按未知 token；去重键 `(src,rel,line)`，跨源同 rel/line 均保留，同源同位置只留最高分。
+- HTTP：非法 `Content-Length`（非数字/负数/重复冲突）400，>32 MiB 413，非法 UTF-8/JSON/顶层非对象 400，统一固定 JSON 不回显堆栈/路径；空 body 仍 `{}`。`/search`、`/embed`、`/rerank`、`/lease` 字段类型校验（`k=1e309/Infinity/NaN` 非有限数 400，不漏成 500），401/403 不变。`service.max_connections` 默认 64（1..1024）非阻塞信号量，超限短回 503 `too_many_connections/retryable:true` 并关闭、不建线程；线程结束/启动失败必释放。`/stats` 增 `active_connections/max_connections`；POSIX `SO_REUSEADDR=true`，Windows 保持 false。
+- 跨平台内存：Windows psapi 字段/行为不变；Linux `/proc/self/status` VmRSS/VmHWM/VmSize→MB 1 位（VmSize 为虚拟空间近似）；macOS `ru_maxrss` 仅峰值、当前/commit 为 null；未知平台全 null；峰值新高全平台记录 `peak_ws_observed_mb/at/stage`；POSIX 无可验证 trim 时返回失败、不增 `trims`/不虚报释放。
+
+### 测试
+- 最终 `DSH_VECTOR_MEMORY_NO_EXIT_CLEANUP=1 node test/run-all.mjs`（最终提交 `da29803`）：**33/33 套通过，74085 ms**（宿主环境带 `DSH_HOME`；日志 `versions/3.3.0/reports/开发树全量测试-20261227-bulk热修-da29803.log`）。新增 bulk 回归 `vm330-bulk-regressions` 27、索引 `vm330-index-regressions` 59（含 A0b 断言 `build_index` 传 `bulk=True`）、服务 `vm330-server-regressions` 82、JS `vm330-js-regressions` 16；旧引擎 59/59、3.2.1 回归 45/45、`vm-paths-unit` 12/12。`a56bd4f` 阶段此前 32/32、105034 ms。
+- 真实模型隔离实测：候选 `vecserve` + `vsearch.py index`，Qwen3-Embedding-0.6B、临时 data_dir、随机端口 3909、48 个短 md，wallMs 6541、chunks 48、dim 1024、`/stats` calls 0→2、`embed_splits` 0→0，实测后停止隔离服务；证据 `versions/3.3.0/reports/真实模型bulk索引实测-20261227.log`。
+- 旧引擎探针参考去重键改 `(src,rel,line)`（零分并列 18→20、跨源 tie 保留两块）；vm321 HTTP 夹具补四个占位索引文件与真实签名；旧 paths 夹具清宿主 `DSH_HOME`。a56bd4f 阶段独立复核与候选产物校验见版本报告；da29803 增量独立复核见 `reports/独立复核-bulk热修-da29803.md` 与验收报告第 10 节（PASS 带低风险保留，无阻断/中危）。
+
+### 已知边界
+- 未做 SWR、gen/commit 代际目录、根目录多文件原子切换、无端口守卫的自动预热；不改 ACL/算法/默认超时，不宣称全面性能提升（bulk 热修仅恢复批量索引整批编码）。
+- Linux/macOS 仅纯解析/模拟测试未实机；真实 DSH 宿主端到端 `compaction/end` 未启动宿主验证；Windows 实机。
+- 云电脑回信核对：Opt 是 preview/v3.2.1-opt 本地分支，已撤回“系统性性能升级”口径；JS 层 `engine.js` 对非数组 `srcs` 仍 `Array.isArray(srcs)` 静默丢弃，是本版已知边界（本轮未改）；歧义 label CLI traceback 属诊断体验边界。
+- 已在本机现役完成本地升级（2026-12-27 15:07，见 `deployment/20261227-local-upgrade/DEPLOYMENT.md`）；仍未 push、未同步 dist、未发布线上。
+
 ## 3.2.1 — 2026-12-26
 
 ## 修复与改进

@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { cliPath, configPath, engineDir, pythonCandidates, readConfig } from './config.js'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DEFAULTS, cliPath, configPath, configPathFor, engineDir, pythonCandidates, readConfig } from './config.js'
 import { recordAutoHits } from './memory-tiers.js'
 import { serviceToken } from './service-token.js'
 
@@ -68,6 +70,63 @@ function splitLines(onLine) {
   }
 }
 
+// CLI 临时配置仅保留引擎认识的顶层字段；内部路径字段/明显密钥字段一律不落盘。
+const CLI_CONFIG_KEYS = new Set(Object.keys(DEFAULTS))
+const SENSITIVE_CONFIG_KEY = /^(?:token|secret|password|passwd|authorization|cookie|private[_-]?key|(?:access|refresh|auth|id|session|csrf)[_-]?token|client[_-]?secret|api[_-]?key|(?:access|secret|private)[_-]?key)$/i
+
+function sanitizeCliConfigValue(value) {
+  if (Array.isArray(value)) return value.map(sanitizeCliConfigValue)
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const [key, child] of Object.entries(value)) {
+      if (SENSITIVE_CONFIG_KEY.test(key)) continue
+      out[key] = sanitizeCliConfigValue(child)
+    }
+    return out
+  }
+  return value
+}
+
+function cliTempConfig(cfg) {
+  // 每次用独立子目录，避免并发 CLI 互相覆盖；0600 在 POSIX 生效，Windows 依赖用户临时目录 ACL。
+  const dir = mkdtempSync(join(tmpdir(), `dsh-vector-cli-${process.pid}-`))
+  const file = join(dir, 'config.json')
+  try {
+    const clean = {}
+    for (const key of Object.keys(cfg)) {
+      if (!CLI_CONFIG_KEYS.has(key)) continue
+      if (SENSITIVE_CONFIG_KEY.test(key)) continue
+      const child = cfg[key]
+      if (child === undefined) continue
+      clean[key] = sanitizeCliConfigValue(child)
+    }
+    writeFileSync(file, `${JSON.stringify(clean, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+  } catch (error) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* 清理失败不掩盖原始错误 */ }
+    throw error
+  }
+  return {
+    path: file,
+    temporary: true,
+    cleanup: () => {
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* 临时文件清理失败不影响主流程 */ }
+    },
+  }
+}
+
+/**
+ * 决定本次 CLI 使用的配置文件：
+ *  - 调用方显式 configPath 字段或 readConfig 记住的实际路径优先；
+ *  - 纯内存 cfg 写只含必要字段的一次性脱敏临时 JSON，CLI 结束/异常时清理；
+ *  - 未提供 cfg / 空对象才回退全局 configPath()（保持旧默认行为）。
+ */
+export function resolveCliConfig(cfg) {
+  const known = configPathFor(cfg)
+  if (known) return { path: known, temporary: false, cleanup: () => {} }
+  if (cfg && typeof cfg === 'object' && Object.keys(cfg).length > 0) return cliTempConfig(cfg)
+  return { path: configPath(), temporary: false, cleanup: () => {} }
+}
+
 /**
  * Run the CLI. Resolves { code, stdout, stderr, ms } and rejects on spawn error
  * or timeout (after killing the child).
@@ -79,8 +138,15 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
       reject(new Error(`向量引擎不存在：${cli}（检查引擎目录）`))
       return
     }
+    let resolvedConfig = null
+    try {
+      resolvedConfig = resolveCliConfig(cfg)
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error(String(error)))
+      return
+    }
     const startedAt = Date.now()
-    const full = ['--config', configPath(), ...args]
+    const full = ['--config', resolvedConfig.path, ...args]
     let child
     try {
       child = spawn(pythonPath(cfg), [cli, ...full], {
@@ -103,6 +169,7 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
         stdio: ['ignore', 'pipe', 'pipe'],
       })
     } catch (error) {
+      try { resolvedConfig.cleanup() } catch { /* ignore */ }
       reject(error instanceof Error ? error : new Error(String(error)))
       return
     }
@@ -119,6 +186,7 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
       settled = true
       if (timer) clearTimeout(timer)
       if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort)
+      try { resolvedConfig.cleanup() } catch { /* ignore */ }
       fn(value)
     }
     const kill = () => {
@@ -135,7 +203,7 @@ export function runCli(cfg, args, { timeoutMs = 180000, signal, onLine } = {}) {
     if (signal) {
       if (signal.aborted) {
         kill()
-        reject(new Error('已取消'))
+        finish(reject, new Error('已取消'))
         return
       }
       signal.addEventListener('abort', onAbort, { once: true })
@@ -281,6 +349,9 @@ export async function httpJson(cfg, path, { method = 'GET', body, timeoutMs = 25
       err.status = response.status
       err.code = data?.code || null
       err.retryable = data?.retryable === true
+      // no_index 终态：409（服务端无索引）或显式 code/missing_index；普通 503 index_updating 不置此标记。
+      err.noIndex = data?.code === 'no_index' || data?.missing_index === true || response.status === 409
+      err.serverError = typeof data?.error === 'string' ? data.error : ''
       throw err
     }
     return data
@@ -311,10 +382,38 @@ export async function stats(cfg) {
   }
 }
 
+export const NO_INDEX_ERROR = '尚未建立索引，请先运行索引'
+
+/** HTTP/错误对象是否代表 no_index 终态（不是可重试的 index_updating）。 */
+export function isNoIndexError(error) {
+  return Boolean(error && (error.noIndex === true || error.code === 'no_index' || error.status === 409 || error.missing_index === true))
+}
+
+/** snapshot 是否明确表示「尚未建立索引」（旧代仍在服务的 stale 快照不算）。 */
+function isNoIndexSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return false
+  if (snapshot.stale === true || snapshot.serving_previous === true) return false
+  return snapshot.missing_index === true || snapshot.code === 'no_index' || snapshot.state === 'no_index' || snapshot.last_error_type === 'IndexMissing'
+}
+
+function noIndexFailure(snapshot, statsPayload) {
+  return {
+    ok: false,
+    code: 'no_index',
+    noIndex: true,
+    launched: false,
+    error: NO_INDEX_ERROR,
+    snapshot: snapshot || null,
+    stats: statsPayload || null,
+  }
+}
+
 /**
  * 等待并（必要时）触发检索快照预热。health.embed=true 只代表模型加载完，
  * 稀疏快照可能仍在构建；服务卡/预热任务必须等到 snapshot.state=ready 才算完成。
  * 返回 {ok, snapshot, stats, launched}；失败/超时返回 ok:false 由调用方决定是否报错。
+ * 无索引（snapshot.missing_index=true 或 /snapshot/warm 返回 409/code=no_index）是终态：
+ * 立即返回 {ok:false, code:'no_index', noIndex:true, launched:false, error}，不重试/不轮询/不派生 CLI。
  */
 export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, retryIntervalMs = 2000, signal = null } = {}) {
   const budget = Math.max(1000, Number(timeoutMs) || 90000)
@@ -334,6 +433,10 @@ export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, r
     const st = await stats(cfg)
     lastStats = st
     if (st && typeof st === 'object' && !(st.snapshot && typeof st.snapshot === 'object')) {
+      // /stats 顶层直接给出 no_index（部分服务版本/测试夹具）：同样是终态，无需 POST。
+      if ((st.missing_index === true || st.code === 'no_index') && st.stale !== true && st.serving_previous !== true) {
+        return noIndexFailure(null, st)
+      }
       // 3.1 的 /stats 是合法响应，只是没有 snapshot 字段（或为 null）。按旧 health.embed
       // 口径兼容完成，不能把滚动升级窗口误判成预热失败并空转到 90 秒。
       let embedReady = st.embed_ready === true
@@ -347,6 +450,9 @@ export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, r
       last = st && st.snapshot && typeof st.snapshot === 'object' ? st.snapshot : null
     }
     if (last) {
+      // 无索引终态：显式 missing_index/code=no_index 时立即失败返回，不 POST、不轮询到超时。
+      // 注意：旧的 {state:'empty'}（无 missing_index 字段）仍走下方旧路径触发 warm。
+      if (isNoIndexSnapshot(last)) return noIndexFailure(last, st)
       // 看到 stale/updating 且手里还有旧 build_count：以当前计数为新基线，必须等它增长。
       if (!sawBuilding && (last.state === 'stale' || (last.state === 'updating' && Number(last.build_count) > 0))) {
         baselineBuildCount = Number(last.build_count) || 0
@@ -391,6 +497,8 @@ export async function warmSnapshot(cfg, { timeoutMs = 90000, intervalMs = 200, r
           await httpJson(cfg, '/snapshot/warm', { method: 'POST', body: {}, timeoutMs: 2500, signal })
         } catch (error) {
           if (signal?.aborted) throw new Error('已取消')
+          // /snapshot/warm 返回 409/code=no_index：不是瞬时网络错误，立即终态返回（POST 不重试）。
+          if (isNoIndexError(error)) return noIndexFailure(last, st || lastStats)
           // 文件替换窗口/瞬时网络错误：不把 launched 当成成功，后续按 retryGap 自动补发。
         }
       }
@@ -442,21 +550,28 @@ export async function stopService(cfg) {
 /**
  * 同步关闭服务：给进程退出钩子用（`process.once('exit')` 里不能 await）。
  * 找不到引擎或服务本来就没跑时安静返回 false。
+ * 传入 cfg 时按调用方配置解析 --config（显式 configPath/readConfig 关联/纯内存临时 JSON）；
+ * 不传 cfg（退出钩子默认）保持全局 configPath() 旧行为。
  */
-export function stopServiceSync({ timeoutMs = 6000 } = {}) {
+export function stopServiceSync({ timeoutMs = 6000, cfg = null } = {}) {
+  let resolvedConfig = null
   try {
     const cli = cliPath()
     if (!existsSync(cli)) return false
-    let cfg = {}
+    const hasCallerCfg = Boolean(cfg && typeof cfg === 'object' && Object.keys(cfg).length > 0)
+    resolvedConfig = hasCallerCfg ? resolveCliConfig(cfg) : { path: configPath(), temporary: false, cleanup: () => {} }
+    let fileCfg = {}
     try {
-      cfg = JSON.parse(readFileSync(configPath(), 'utf8'))
+      fileCfg = JSON.parse(readFileSync(resolvedConfig.path, 'utf8'))
     } catch {
-      cfg = {}
+      fileCfg = {}
     }
+    // 调用方 cfg 的 python 优先；没有则沿用旧行为从对应配置文件里取。
+    const pythonCfg = hasCallerCfg ? { ...fileCfg, ...cfg, python: cfg.python || fileCfg.python || '' } : fileCfg
     // --if-watch-pid：只关掉「自己认领的」那一个服务实例。
     // 任何导入插件的进程（测试套件、脚本、另一个宿主）退出时都不能误杀别人的服务
     // （2026-11-26 取证：测试套件靠这条路径静默杀掉现役 8479 共 6 次）。
-    const result = spawnSync(pythonPath(cfg), [cli, '--config', configPath(), 'serve', '--stop', '--if-watch-pid', String(process.pid)], {
+    const result = spawnSync(pythonPath(pythonCfg), [cli, '--config', resolvedConfig.path, 'serve', '--stop', '--if-watch-pid', String(process.pid)], {
       cwd: engineDir(),
       timeout: timeoutMs,
       windowsHide: true,
@@ -466,6 +581,8 @@ export function stopServiceSync({ timeoutMs = 6000 } = {}) {
     return result.status === 0
   } catch {
     return false
+  } finally {
+    try { resolvedConfig?.cleanup?.() } catch { /* ignore */ }
   }
 }
 
@@ -620,6 +737,15 @@ export async function search(cfg, { query, k, rerank, src, srcs, signal, timeout
         break
       } catch (error) {
         if (signal?.aborted) throw new Error('已取消')
+        // 无索引终态（409/code=no_index）：不重试、不回退慢 CLI，明确报错交给上层快速降级。
+        if (isNoIndexError(error)) {
+          const terminal = new Error(NO_INDEX_ERROR)
+          terminal.code = 'no_index'
+          terminal.noIndex = true
+          terminal.status = error?.status ?? 409
+          terminal.noCliFallback = true
+          throw terminal
+        }
         // 索引正处于原子替换窗口：只在剩余预算内做至多 2 次短退避，绝不派生慢 CLI。
         if (error?.status === 503 && error?.code === 'index_updating') {
           sawUpdating = true

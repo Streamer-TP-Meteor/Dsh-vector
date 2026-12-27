@@ -9,7 +9,8 @@
 
   GET  /health          -> {ok, embed, rerank, model, dim, rss_mb, worker_alive, queue_len,
                             service_pid, started_at}
-  POST /embed           -> {texts:[...], kind:"query"|"document"} => {vectors, dim, ms, queue_ms, infer_ms}
+  POST /embed           -> {texts:[...], kind:"query"|"document", bulk?:true} => {vectors, dim, ms, queue_ms, infer_ms}
+                            bulk:true 仅用于批量建索引（整批编码，不被 infer_doc_slice_texts 切片）；缺省为普通请求
   POST /rerank          -> {query, docs:[...]} => {scores, ms, queue_ms, infer_ms}
   GET  /stats           -> 运行统计 {calls, last_ms, rss_mb, dim, embed_ready, rerank_ready,
                             unload_count, last_unload_at, service_pid, started_at}
@@ -22,7 +23,8 @@ JSON/取结果的开销）。**判断超时请用 infer_ms**：并发时 ms 会�
 
 由 vindex.ensure_service() 按需拉起（detached），也可以手动：python vecserve.py
 """
-import os, sys, json, time, argparse, threading, queue, ctypes, hmac, secrets, io, shutil, subprocess
+import os, sys, json, time, argparse, threading, queue, ctypes, hmac, secrets, io, shutil, subprocess, socket, math
+from http.server import ThreadingHTTPServer
 from datetime import datetime
 
 import numpy as np
@@ -31,6 +33,7 @@ SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SKILL_DIR)
 
 _lock = threading.Lock()
+_conn_stat_lock = threading.Lock()  # V-08：active_connections 计数（/stats 可观测）
 _state = {
     "cfg": None, "embed": None, "rerank": None,
     "embed_err": None, "rerank_err": None,
@@ -51,6 +54,8 @@ _state = {
     # 由每次 _mem_snapshot() 采样发现新高时记录；阶段由快照构建等路径设置）。
     "stage": "idle", "peak_ws_tracked_mb": 0.0,
     "peak_ws_observed_at": None, "peak_ws_observed_stage": None,
+    # V-08：当前已建立（handler 正在处理）的 HTTP 连接数，/stats 顶层可观测；不放进 /health。
+    "active_connections": 0,
 }
 
 
@@ -73,6 +78,8 @@ _worker = {"thread": None, "started": False, "respawns": 0}
 # 用 (优先级, 序号) 的小顶堆：查询嵌入优先级 0，文档嵌入/重排等普通任务 10；
 # 同一优先级仍严格 FIFO。文档批在 encode 分片之间会调用 _yield_to_urgent_jobs() 让查询
 # 插入执行（默认每片最多 service.infer_doc_slice_texts=4 条），不靠抢占线程、不增推理线程。
+# 3.3.0（同步 3.2.1 生产热修）：批量建索引请求带 bulk:true，跳过按条切片、恢复整批 encode
+# 吞吐；普通交互文档嵌入仍按 4 条分片，查询嵌入本身不切片也不受影响。
 _PRIORITY_QUERY = 0
 _PRIORITY_NORMAL = 10
 _work_q = queue.PriorityQueue()
@@ -285,38 +292,107 @@ class _PMC(ctypes.Structure):
                 ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
 
 
+def _note_peak_observed(peak):
+    """峰值新高时记录观测时刻与阶段（Windows/Linux/macOS 共用；取不到峰值不记）。"""
+    try:
+        if peak is None:
+            return
+        if float(peak) > float(_state.get("peak_ws_tracked_mb") or 0.0) + 0.05:
+            _state["peak_ws_tracked_mb"] = float(peak)
+            _state["peak_ws_observed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            _state["peak_ws_observed_stage"] = _state.get("stage") or "unknown"
+    except Exception:
+        pass
+
+
+def _parse_proc_status_mem(text):
+    """纯解析 Linux /proc/self/status：VmRSS/VmHWM/VmSize（kB）→ (rss_mb, peak_mb, commit_mb)。
+
+    每项独立解析、保留 1 位小数；缺失或非法项诚实返回 None，绝不伪造。
+    抽成纯函数便于在 Windows 单测里直接喂 Linux 文本。
+    """
+    vals = {}
+    for line in str(text or "").splitlines():
+        if ":" not in line:
+            continue
+        key, _, rest = line.partition(":")
+        key = key.strip()
+        if key not in ("VmRSS", "VmHWM", "VmSize"):
+            continue
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        if len(parts) >= 2 and parts[1].strip().lower() != "kb":
+            continue
+        try:
+            kb = float(parts[0])
+        except (TypeError, ValueError):
+            continue
+        if kb < 0:
+            continue
+        vals[key] = round(kb / 1024.0, 1)
+    return (vals.get("VmRSS"), vals.get("VmHWM"), vals.get("VmSize"))
+
+
+def _mem_snapshot_linux(path=None):
+    """Linux：/proc/self/status 的 VmRSS→当前工作集，VmHWM→峰值，VmSize→提交口径。"""
+    with open(path or "/proc/self/status", "r", encoding="utf-8", errors="replace") as f:
+        return _parse_proc_status_mem(f.read())
+
+
+def _mem_snapshot_darwin():
+    """macOS：resource.getrusage(RUSAGE_SELF).ru_maxrss（Darwin 单位=字节）只给峰值；
+    当前 RSS / commit 没有可靠的等价读数，诚实返回 None。"""
+    import resource
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    raw = getattr(ru, "ru_maxrss", None)
+    if raw is None:
+        return None, None, None
+    try:
+        peak = round(float(raw) / 1048576.0, 1)
+    except (TypeError, ValueError):
+        return None, None, None
+    return None, peak, None
+
+
 def _mem_snapshot():
     """(working_set_mb, peak_working_set_mb, commit_mb) —— 取不到时对应项为 None。
 
     SVC-⑤：RSS 只是工作集。Windows 上工作集既会被 trim 掉（数字变好看但内存没还），
     也会被大 batch 的高水位顶上去；真正决定「会不会把机器撑爆」的是提交内存
     （PagefileUsage ≈ PrivateUsage）。所以护栏按工作集触发、看提交内存决定要不要卸模型。
+
+    V-05：Windows 原 psapi 行为/字段名不变；Linux 读 /proc/self/status；macOS 只取
+    getrusage 峰值（字节→MB），取不到的字段为 None。峰值新高时间/阶段所有平台共用。
     """
-    try:
-        ps = ctypes.WinDLL("psapi")
-        k = ctypes.WinDLL("kernel32")
-        ps.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_uint32]
-        k.GetCurrentProcess.restype = ctypes.c_void_p
-        c = _PMC()
-        c.cb = ctypes.sizeof(c)
-        if ps.GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
-            mb = 1048576.0
-            ws = round(c.WorkingSetSize / mb, 1)
-            peak = round(c.PeakWorkingSetSize / mb, 1)
-            commit = round(c.PagefileUsage / mb, 1)
-            # 3.2.1：PeakWorkingSetSize 是进程生命周期最高水位，本身没有时间戳；
-            # 每次采样发现新高就记下观测时刻与阶段（_state 在模块顶部已定义）。
-            try:
-                if peak > float(_state.get("peak_ws_tracked_mb") or 0.0) + 0.05:
-                    _state["peak_ws_tracked_mb"] = peak
-                    _state["peak_ws_observed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-                    _state["peak_ws_observed_stage"] = _state.get("stage") or "unknown"
-            except Exception:
-                pass
-            return (ws, peak, commit)
-    except Exception:
-        pass
-    return None, None, None
+    ws = peak = commit = None
+    if os.name == "nt":
+        try:
+            ps = ctypes.WinDLL("psapi")
+            k = ctypes.WinDLL("kernel32")
+            ps.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_uint32]
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            c = _PMC()
+            c.cb = ctypes.sizeof(c)
+            if ps.GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb):
+                mb = 1048576.0
+                ws = round(c.WorkingSetSize / mb, 1)
+                peak = round(c.PeakWorkingSetSize / mb, 1)
+                commit = round(c.PagefileUsage / mb, 1)
+        except Exception:
+            ws = peak = commit = None
+    elif sys.platform.startswith("linux"):
+        try:
+            ws, peak, commit = _mem_snapshot_linux()
+        except Exception:
+            ws = peak = commit = None
+    elif sys.platform == "darwin":
+        try:
+            ws, peak, commit = _mem_snapshot_darwin()
+        except Exception:
+            ws = peak = commit = None
+    _note_peak_observed(peak)
+    return ws, peak, commit
 
 
 def rss_mb():
@@ -324,7 +400,13 @@ def rss_mb():
 
 
 def _trim_working_set():
-    """把工作集还给系统（页面变冷，下次用到再按需换页回来）。不改提交内存。"""
+    """把工作集还给系统（页面变冷，下次用到再按需换页回来）。不改提交内存。
+
+    仅 Windows 有可验证的 EmptyWorkingSet 实现；POSIX 没有等价且可验证的"释放"，
+    直接返回 False：不虚增 trims、不假装释放。Windows 计数行为保持原样。
+    """
+    if os.name != "nt":
+        return False
     try:
         import msvcrt
         msvcrt.heapmin()
@@ -344,6 +426,7 @@ def _trim_working_set():
         pass
     _state["trims"] = int(_state.get("trims") or 0) + 1
     _state["last_trim_at"] = time.time()
+    return True
 
 
 def started_at_iso():
@@ -519,11 +602,12 @@ def _cap_texts(m, texts, cap):
     return out, len(over)
 
 
-def _embed_inline(cfg, texts, kind):
+def _embed_inline(cfg, texts, kind, bulk=False):
     """真正干活的函数：只在常驻 worker 线程里被调用（torch 线程池因此只长一份）。
 
     SVC-①/⑤：按 token 预算分批（不再死切条数），单条超长先截断；两件事都留日志。
     每条文本都会算到，向量与调用方下标一一对应（只是内部改变了合批方式）。
+    bulk=True：索引 CLI 的批量文档嵌入，跳过按条协作切片，整批 encode 恢复索引吞吐。
     """
     import torch
     m = get_embed(cfg)
@@ -552,7 +636,9 @@ def _embed_inline(cfg, texts, kind):
     # 3.2.1：真实模型实测一次 encode 32 条文档 ≈ 12 秒；仅在任务之间排优先级仍会让
     # 恰好排在后面的自动召回等完整个 12 秒。文档批在 encode 分片间协作让出，默认每片
     # 最多 4 条（service.infer_doc_slice_texts=1..32 可调；查嵌入本身不再切片）。
-    if kind != "query":
+    # 3.3.0：索引批量请求（bulk=True）不走这套按条切片——32 条被拆成 8 次 encode 会让
+    # 索引吞吐降到约 0.3 块/s；仅非 query 且非 bulk 的普通文档嵌入保留切片让出。
+    if kind != "query" and not bulk:
         try:
             slice_n = int((cfg.get("service") or {}).get("infer_doc_slice_texts", 4))
         except (TypeError, ValueError):
@@ -584,14 +670,15 @@ def _embed_inline(cfg, texts, kind):
     return np.vstack(out)
 
 
-def do_embed(cfg, texts, kind):
+def do_embed(cfg, texts, kind, bulk=False):
     """handler 侧入口：只入队 + 等结果，推理在常驻 worker 线程完成（协议不变）。
 
+    bulk=True 仅用于批量建索引，透传给 _embed_inline 跳过按条切片；默认 False 保持旧行为。
     返回 (vectors, queue_ms, infer_ms)。
     """
     _state["active"] = int(_state.get("active") or 0) + 1
     try:
-        return _timed_in_worker(_embed_inline, cfg, texts, kind, timeout=_req_timeout(cfg),
+        return _timed_in_worker(_embed_inline, cfg, texts, kind, bulk=bulk, timeout=_req_timeout(cfg),
                                 _priority=_PRIORITY_QUERY if kind == "query" else _PRIORITY_NORMAL)
     finally:
         _state["active"] = max(0, int(_state.get("active") or 0) - 1)
@@ -694,7 +781,7 @@ def _mem_guard(cfg):
         return None
     if int(_state.get("active") or 0) > 0:
         return None
-    _run_in_worker(_trim_working_set, timeout=60)
+    trim_ok = bool(_run_in_worker(_trim_working_set, timeout=60))
     ws2, _peak2, commit2 = _mem_snapshot()
     idle_min = float(svc.get("recycle_idle_min") or 0)
     last = float(_state.get("last_req_at") or _state.get("t0") or time.time())
@@ -707,11 +794,17 @@ def _mem_guard(cfg):
     _state["mem_reclaims"] = int(_state.get("mem_reclaims") or 0) + 1
     ev = {"at": time.time(), "limit_mb": limit, "ws_mb": ws, "peak_ws_mb": peak,
           "commit_mb": commit, "ws_after_mb": ws2, "commit_after_mb": commit2,
-          "dropped_embed": bool(dropped)}
+          "trimmed": trim_ok, "dropped_embed": bool(dropped)}
     _state["last_mem_event"] = ev
-    print("[vecserve] 内存兜底回收：RSS %.0fMB > 阈值 %.0fMB（commit %.0fMB，峰值 %.0fMB）"
-          " → 已清工作集，RSS 降到 %.0fMB%s"
-          % (ws, limit, commit or 0, peak or 0, ws2 or 0, dropped), flush=True)
+    if trim_ok:
+        print("[vecserve] 内存兜底回收：RSS %.0fMB > 阈值 %.0fMB（commit %.0fMB，峰值 %.0fMB）"
+              " → 已清工作集，RSS 降到 %.0fMB%s"
+              % (ws, limit, commit or 0, peak or 0, ws2 or 0, dropped), flush=True)
+    else:
+        # V-05：POSIX 没有可验证的 EmptyWorkingSet 等价实现，不虚报释放、trims 不增。
+        print("[vecserve] 内存兜底检查：RSS %.0fMB > 阈值 %.0fMB（commit %.0fMB，峰值 %.0fMB）"
+              " → 当前平台无可验证工作集 trim 实现（未虚报释放，RSS %.0fMB）%s"
+              % (ws, limit, commit or 0, peak or 0, ws2 or 0, dropped), flush=True)
     return ev
 
 
@@ -1054,6 +1147,21 @@ class IndexUpdating(RuntimeError):
         self.retryable = True
 
 
+class IndexMissing(RuntimeError):
+    """V-01：四个索引文件全都不存在（从未建立索引/被外部整体移走）。终态，不可重试。"""
+    def __init__(self, message="尚未建立索引，请先运行索引"):
+        super().__init__(message)
+        self.code = "no_index"
+        self.retryable = False
+
+
+class BadRequest(Exception):
+    """V-08：畸形的请求体/字段类型 → HTTP 400（只带固定安全话术，绝不回显堆栈或路径）。"""
+    def __init__(self, message="请求参数不合法", code="bad_request"):
+        super().__init__(message)
+        self.code = code
+
+
 # 检索快照缓存：四个索引文件共同组成代际签名。加锁只保护下面的状态与通知；
 # 构建快照、加载数组、查询向量推理、稠密/稀疏打分一律不持锁。
 _SNAPSHOT_FILES = ("vectors", "meta", "tokens", "manifest")
@@ -1081,7 +1189,10 @@ _snapshot_stats = {"build_count": 0, "fallback_count": 0, "hit_count": 0, "miss_
                    "last_build_readers_left": None,
                    # 3.2.1：IndexUpdating（503）计数与最近一次原因（只记服务端固定话术，不含 query）
                    "updating_count": 0, "last_updating_at": None,
-                   "last_updating_reason": None, "last_updating_ms": None}
+                   "last_updating_reason": None, "last_updating_ms": None,
+                   # V-01：no_index（409）计数/最近时间，只记固定话术，不记录 query
+                   "no_index_count": 0, "last_no_index_at": None,
+                   "last_no_index_reason": None}
 # 3.2.1：显式预热闸门。清失败冷却才可能重新触发昂贵构建；首次显式清除保留
 # （设置页/测试的合法用法），短时间内的重复清除请求返回 429，避免被串行刷重建。
 _warm_gate = {"last_cooldown_clear_mono": 0.0, "last_cooldown_clear_at": None,
@@ -1118,6 +1229,66 @@ def _safe_index_sig(vs, cfg):
         return None
 
 
+def _index_file_state(vs, cfg):
+    """只读 stat 判断四件套存在性：'missing' 全无 / 'partial' 只缺部分 / 'ok' 齐全 / 'unknown' 无法取路径。
+
+    V-01：全无索引文件 = 从未建立（或被整体移走）的终态 IndexMissing；
+    只缺一部分 = 写入者正在逐个原子替换的更新窗口，仍归可重试的 IndexUpdating。
+    """
+    try:
+        p = vs.paths(cfg)
+    except Exception:
+        return "unknown"
+    present = 0
+    for key in _SNAPSHOT_FILES:
+        try:
+            os.stat(p[key])
+            present += 1
+        except FileNotFoundError:
+            pass
+        except (KeyError, TypeError):
+            return "unknown"
+        except OSError:
+            # 存在但暂时不可读（权限/占用）：按存在处理，不能误判成从未建立索引。
+            present += 1
+    if present == 0:
+        return "missing"
+    if present < len(_SNAPSHOT_FILES):
+        return "partial"
+    return "ok"
+
+
+def _index_missing_on_disk(vs, cfg):
+    return _index_file_state(vs, cfg) == "missing"
+
+
+def _drop_snapshot_refs():
+    """索引整体缺失时丢掉内存里的旧快照引用（不碰 building/readers/fail 标记）。"""
+    with _snapshot_cond:
+        _snapshot.update(snap=None, sig=None, idx=None, idx_sig=None)
+        _snapshot_cond.notify_all()
+
+
+def _record_index_missing(exc=None):
+    """V-01：把 409 no_index 计入 /stats.snapshot（只记固定话术，绝不记录 query）。"""
+    try:
+        now_wall = datetime.now().astimezone().isoformat(timespec="seconds")
+        now_mono = time.monotonic()
+        reason = str(exc) if exc is not None else "尚未建立索引，请先运行索引"
+        with _snapshot_cond:
+            _snapshot_stats["no_index_count"] = int(_snapshot_stats.get("no_index_count") or 0) + 1
+            _snapshot_stats["last_no_index_at"] = now_wall
+            _snapshot_stats["last_no_index_reason"] = reason[:160]
+            last_log = float(_snapshot_stats.get("last_no_index_log_mono") or 0.0)
+            do_log = last_log <= 0.0 or (now_mono - last_log) >= 5.0
+            if do_log:
+                _snapshot_stats["last_no_index_log_mono"] = now_mono
+        if do_log:
+            print("[vecserve] 409 no_index: %s" % reason[:160], flush=True)
+    except Exception:
+        pass
+
+
 def _snapshot_public_stats(cfg=None, vs=None):
     """公开快照状态；ready 必须同时满足「内存有快照」且「签名等于当前磁盘四文件」。
 
@@ -1131,10 +1302,16 @@ def _snapshot_public_stats(cfg=None, vs=None):
     if vs is None and cfg is not None:
         vs = _vindex()
     cur_sig = _safe_index_sig(vs, cfg) if (cfg is not None and vs is not None) else None
+    # V-01：missing_index 只表示四件套全无；部分缺失/更新中仍为 False（走 updating/503）。
+    missing_idx = _index_missing_on_disk(vs, cfg) if (cfg is not None and vs is not None) else False
     with _snapshot_cond:
         st = dict(_snapshot_stats)
         st["last_timings"] = dict(st["last_timings"]) if st.get("last_timings") else None
         st["supported"] = True
+        st["missing_index"] = bool(missing_idx)
+        st.setdefault("no_index_count", 0)
+        st.setdefault("last_no_index_at", None)
+        st.setdefault("last_no_index_reason", None)
         st["warm_reject_count"] = int(_warm_gate.get("reject_count") or 0)
         st["last_warm_reject_at"] = _warm_gate.get("last_reject_at")
         st["cooldown_clears"] = int(_warm_gate.get("clear_count") or 0)
@@ -1260,8 +1437,8 @@ def _build_snapshot(vs, cfg, claimed_sig, trigger=None, trim_before=False):
         allow_trim = bool(((cfg or {}).get("service") or {}).get("snapshot_rebuild_trim", False))
         if trim_before and allow_trim:
             _state["stage"] = "snapshot_trim"
-            _trim_working_set()
-            trimmed = True
+            # V-05：只有真的执行了平台 trim（Windows）才记 trimmed；POSIX 返回 False，不假装释放。
+            trimmed = bool(_trim_working_set())
     except Exception:
         pass
     # 每次尝试的中间产物都显式置空；尤其 S2 才发现换代时，旧 snap 不能随局部变量
@@ -1278,7 +1455,12 @@ def _build_snapshot(vs, cfg, claimed_sig, trigger=None, trim_before=False):
     for _attempt in range(_SNAPSHOT_BUILD_ATTEMPTS):
         cur0 = _safe_index_sig(vs, cfg)
         if cur0 is None:
+            state0 = _index_file_state(vs, cfg)
             _give_up_building()
+            if state0 == "missing":
+                # V-01：构建中四文件被整体移走/删除 → 终态 no_index，而不是无限 503。
+                _drop_snapshot_refs()
+                raise IndexMissing()
             raise IndexUpdating("索引文件不完整或正在写入，请重试")
         if cur0 != base_sig:
             base_sig = cur0
@@ -1380,6 +1562,16 @@ def _build_snapshot(vs, cfg, claimed_sig, trigger=None, trim_before=False):
                 manifest = None
                 time.sleep(0.08)
                 continue
+            if cur_after is None:
+                # V-01：读的过程中索引被整体移走 → 终态 no_index；只缺部分仍按更新中 503。
+                state_after = _index_file_state(vs, cfg)
+                if state_after == "missing":
+                    _give_up_building()
+                    _drop_snapshot_refs()
+                    raise IndexMissing()
+                if state_after == "partial":
+                    _give_up_building()
+                    raise IndexUpdating("索引文件不完整或正在写入，请重试")
             # 同一代际下构建失败：有已验证 idx 时进入回退并清理半成品；否则让 handler 按 500 处理。
             build_ms = (time.perf_counter() - t_build) * 1000.0
             _mark_snapshot_failed(cfg, base_sig, exc, idx=idx, idx_valid=idx_valid)
@@ -1411,7 +1603,11 @@ def _snapshot_lookup(vs, cfg, trigger=None, reader=False):
         try:
             s0 = _index_sig(vs, cfg)
         except OSError:
-            # 索引写入者正在逐个原子替换四个文件：暂时缺文件是「更新中」，不是服务器内部错误。
+            # V-01：四个索引文件全无 → 从未建立/被整体移走（终态 no_index，409 不可重试）；
+            # 只缺一部分 → 写入者正在逐个原子替换的更新窗口（仍 IndexUpdating 503 可重试）。
+            if _index_missing_on_disk(vs, cfg):
+                _drop_snapshot_refs()
+                raise IndexMissing()
             raise IndexUpdating("索引文件正在更新，请稍后重试")
         build = False
         had_old = False
@@ -1494,6 +1690,9 @@ def _warm_snapshot_worker(cfg, trigger="startup_warm"):
             _fallback_sem.release()
         print("[vecserve] 检索快照预热完成 state=%s build_ms=%s"
               % (res.get("state"), int(round(res.get("build_ms") or 0))), flush=True)
+    except IndexMissing as e:
+        # V-01：无索引时启动后台 warm 只打一行普通日志后退出，不重试、不空转。
+        print("[vecserve] 检索快照预热跳过：%s" % str(e)[:160], flush=True)
     except Exception as e:
         print("[vecserve] 检索快照预热失败（%s: %s）"
               % (type(e).__name__, str(e)[:160]), flush=True)
@@ -1767,6 +1966,131 @@ def _allow_origin(cfg, origin):
     return bool(host and host == bind and service.get("allow_remote"))
 
 
+def _validate_search_body(body):
+    """V-07/V-08：/search 顶层与关键字段类型校验，非法统一抛 BadRequest(400)。
+
+    保留旧兼容：src/srcs 为空值（None/''/[]）仍表示不过滤，由调用处 srcs or None 归一；
+    k/rerank 的数值宽容交给 vindex.search，其 ValueError 在 handler 内映射 400。
+    """
+    if not isinstance(body, dict):
+        raise BadRequest("请求体必须是 JSON 对象")
+    query = body.get("query")
+    if query is None:
+        query = ""
+    elif not isinstance(query, str):
+        raise BadRequest("query 必须是字符串")
+    src = body.get("src")
+    if src is not None and not isinstance(src, str):
+        raise BadRequest("src 必须是字符串或 null")
+    srcs = body.get("srcs")
+    if srcs is not None:
+        if isinstance(srcs, str):
+            srcs = [x for x in srcs.split(",") if x]
+        elif isinstance(srcs, list):
+            if any(not isinstance(x, str) for x in srcs):
+                raise BadRequest("srcs 数组中的每一项都必须是字符串")
+        else:
+            raise BadRequest("srcs 必须是字符串、字符串数组或 null")
+    k = body.get("k")
+    if k is not None and (isinstance(k, bool) or not isinstance(k, (int, float, str))):
+        raise BadRequest("k 必须是数字")
+    # JSON 的 1e309 / Infinity 会解析成非有限 float；int(inf) 抛 OverflowError，不能漏成 500。
+    if isinstance(k, float) and not math.isfinite(k):
+        raise BadRequest("k 必须是有限数字")
+    rerank = body.get("rerank")
+    if rerank is not None and not isinstance(rerank, bool):
+        raise BadRequest("rerank 必须是布尔值")
+    return query, k, rerank, src, srcs
+
+
+def _max_connections(cfg):
+    """V-08：service.max_connections，缺省/非法回落 64，clamp 到 1..1024。"""
+    raw = ((cfg or {}).get("service") or {}).get("max_connections", 64)
+    if raw is None:
+        return 64
+    try:
+        if isinstance(raw, bool):
+            raise TypeError("bool")
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 64
+    return max(1, min(1024, val))
+
+
+# V-08：显式最大并发连接上限 + 单实例绑定语义。
+class _SingleInstanceHTTPServer(ThreadingHTTPServer):
+    """Windows 必须关闭 SO_REUSEADDR 防双实例抢答；POSIX 允许复用 TIME_WAIT。
+
+    每个连接在进入处理前非阻塞抢一个信号量名额；抢不到立刻短回 503 JSON 并关闭，
+    不无限起线程。线程结束（process_request_thread finally）必释放名额。
+    """
+    allow_reuse_address = (os.name != "nt")
+    # socketserver 默认 listen backlog 只有 5；20 路裸 HTTP 同时握手时，Windows
+    # 会在 accept 队列溢出时直接重置连接（客户端只看到 fetch failed）。
+    request_queue_size = 256
+
+    def __init__(self, server_address, RequestHandlerClass, max_connections=64, **kwargs):
+        try:
+            if isinstance(max_connections, bool):
+                raise TypeError("bool")
+            mc = int(max_connections)
+        except (TypeError, ValueError):
+            mc = 64
+        self._max_connections = max(1, min(1024, mc))
+        self._conn_slots = threading.BoundedSemaphore(self._max_connections)
+        super().__init__(server_address, RequestHandlerClass, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._conn_slots.acquire(blocking=False):
+            self._reject_over_limit(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._release_conn_slot()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release_conn_slot()
+
+    def _release_conn_slot(self):
+        try:
+            self._conn_slots.release()
+        except ValueError:
+            pass
+
+    def _reject_over_limit(self, request):
+        """超限：短回 503 JSON 并关闭（先半关写端、轻排空已到字节，避免 RST 吞掉响应）。"""
+        body = json.dumps({"ok": False, "error": "服务繁忙，连接数已达上限，请稍后重试",
+                           "code": "too_many_connections", "retryable": True},
+                          ensure_ascii=False).encode("utf-8")
+        try:
+            request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                            b"Content-Type: application/json; charset=utf-8\r\n"
+                            b"Connection: close\r\n"
+                            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n" + body)
+        except Exception:
+            pass
+        try:
+            request.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+        try:
+            request.settimeout(0.05)
+            for _ in range(4):
+                if not request.recv(4096):
+                    break
+        except Exception:
+            pass
+        try:
+            self.shutdown_request(request)
+        except Exception:
+            pass
+
+
 def make_handler(cfg, server_holder):
 
     from http.server import BaseHTTPRequestHandler
@@ -1786,10 +2110,15 @@ def make_handler(cfg, server_holder):
         def handle(self):
             # 客户端中途断开（健康轮询超时、被 kill 的 CLI）会在写响应时抛 ConnectionResetError，
             # 那只是对端没了，不是服务故障。吞掉，免得日志被 62+ 条 Traceback 淹没。
+            with _conn_stat_lock:
+                _state["active_connections"] = int(_state.get("active_connections") or 0) + 1
             try:
                 super().handle()
             except (ConnectionError, OSError):
                 self.close_connection = True
+            finally:
+                with _conn_stat_lock:
+                    _state["active_connections"] = max(0, int(_state.get("active_connections") or 0) - 1)
 
         def _guard(self):
             """只接受本机程序的请求。
@@ -1822,17 +2151,61 @@ def make_handler(cfg, server_holder):
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
             except (ConnectionError, OSError):
                 self.close_connection = True
 
         def _body(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n < 0 or n > self.MAX_BODY:
+            # V-08：Content-Length 非整数/负数/重复冲突 → 400；过大 → 413；空 body 仍按 {} 兼容；
+            # 非法 UTF-8/JSON/非对象顶层 → 400。所有错误只回固定安全话术，不带异常细节/路径/堆栈。
+            vals = self.headers.get_all("Content-Length")
+            if not vals:
+                n = 0
+            else:
+                nums = []
+                for raw in vals:
+                    s = str(raw).strip()
+                    if s == "":
+                        nums.append(0)
+                        continue
+                    if not s.isascii() or not s.isdigit():
+                        self.close_connection = True
+                        raise BadRequest("Content-Length 不合法")
+                    nums.append(int(s))
+                if len(set(nums)) != 1:
+                    self.close_connection = True
+                    raise BadRequest("Content-Length 不合法")
+                n = nums[0]
+            if n > self.MAX_BODY:
                 self.close_connection = True
                 raise BodyTooLarge("请求体太大（%d 字节，上限 %d）" % (n, self.MAX_BODY))
-            return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            if n <= 0:
+                return {}
+            try:
+                raw = self.rfile.read(n)
+            except (OSError, ValueError):
+                self.close_connection = True
+                raise BadRequest("请求体读取失败")
+            if len(raw) != n:
+                self.close_connection = True
+                raise BadRequest("请求体不完整")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                self.close_connection = True
+                raise BadRequest("请求体不是合法的 UTF-8 JSON")
+            try:
+                body = json.loads(text)
+            except ValueError:
+                self.close_connection = True
+                raise BadRequest("请求体不是合法的 JSON")
+            if not isinstance(body, dict):
+                self.close_connection = True
+                raise BadRequest("请求体必须是 JSON 对象")
+            return body
 
         def _auth_guard(self):
             """SEC-03：除 GET /health 外的端点都要 X-Vector-Token。
@@ -1902,6 +2275,9 @@ def make_handler(cfg, server_holder):
                             "embed_splits": _state.get("embed_splits") or 0,
                             "embed_truncated": _state.get("embed_truncated") or 0,
                             "snapshot": _snapshot_public_stats(cfg),
+                            # V-08：当前处理中连接数 / 配置上限（只在 /stats；/health 键集严格不变）
+                            "active_connections": int(_state.get("active_connections") or 0),
+                            "max_connections": int((getattr(server_holder[0] if isinstance(server_holder, (list, tuple)) and server_holder else None, "_max_connections", 0) or 0) or _max_connections(cfg)),
                             # S-P1：与 /health 同名同义的实例身份字段（既有键名一个没动）
                             "service_pid": os.getpid(), "started_at": started_at_iso()})
             else:
@@ -1918,23 +2294,55 @@ def make_handler(cfg, server_holder):
                 t = time.time()
                 _state["last_req_at"] = t
                 if self.path.startswith("/embed"):
-                    v, q_ms, i_ms = do_embed(cfg, body.get("texts", []), body.get("kind", "document"))
+                    texts = body.get("texts", [])
+                    if texts is None:
+                        texts = []
+                    if not isinstance(texts, list) or any(not isinstance(x, str) for x in texts):
+                        raise BadRequest("texts 必须是字符串数组")
+                    kind = body.get("kind", "document")
+                    if kind is None:
+                        kind = "document"
+                    if not isinstance(kind, str):
+                        raise BadRequest("kind 必须是字符串")
+                    # 3.3.0（同步 3.2.1 生产热修）：索引 CLI 的批量请求带 bulk=true，跳过分片
+                    # 恢复批量编码吞吐；仅在布尔 True 时用新关键字调用，未带该字段的旧请求/
+                    # 旧测试替身保持原三参调用形状（do_embed(cfg, texts, kind)）。
+                    if body.get("bulk") is True:
+                        v, q_ms, i_ms = do_embed(cfg, texts, kind, bulk=True)
+                    else:
+                        v, q_ms, i_ms = do_embed(cfg, texts, kind)
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
                     self._send({"vectors": v.tolist(), "dim": int(v.shape[1]) if v.size else 0,
                                 "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
                 elif self.path.startswith("/rerank"):
-                    s, q_ms, i_ms = do_rerank(cfg, body["query"], body.get("docs", []))
+                    rq = body.get("query")
+                    if not isinstance(rq, str):
+                        raise BadRequest("query 必须是字符串")
+                    rdocs = body.get("docs", [])
+                    if rdocs is None:
+                        rdocs = []
+                    if not isinstance(rdocs, list) or any(not isinstance(x, str) for x in rdocs):
+                        raise BadRequest("docs 必须是字符串数组")
+                    s, q_ms, i_ms = do_rerank(cfg, rq, rdocs)
                     ms = int((time.time() - t) * 1000)
                     _state["calls"] += 1; _state["last_ms"] = ms
                     self._send({"scores": s, "ms": ms, "queue_ms": q_ms, "infer_ms": i_ms})
                 elif self.path.startswith("/snapshot/warm"):
                     # 只触发后台预热，不在 HTTP 请求里阻塞完整构建（接口返回 202）。
+                    # V-01：四件套全无 → 终态 409 no_index（优先于 embed/冷却/429，不建线程不清冷却）；
+                    # 只缺部分 → 写入者替换窗口，仍 503 index_updating（可重试，不建线程不清冷却）。
+                    vs_warm = _vindex()
+                    state_warm = _index_file_state(vs_warm, cfg)
+                    if state_warm == "missing":
+                        raise IndexMissing()
+                    if state_warm == "partial":
+                        raise IndexUpdating("索引文件正在更新，请稍后重试")
                     if _state["embed"] is None:
                         raise IndexUpdating("模型尚未就绪，暂时不能预热检索快照")
                     now_mono = time.monotonic()
                     now_wall = datetime.now().astimezone().isoformat(timespec="seconds")
-                    cur_sig = _safe_index_sig(_vindex(), cfg)
+                    cur_sig = _safe_index_sig(vs_warm, cfg)
                     started = True
                     reject_sec = None
                     with _snapshot_cond:
@@ -1979,10 +2387,8 @@ def make_handler(cfg, server_holder):
                 elif self.path.startswith("/search"):
                     # 常驻进程内直接检索：快照缓存/单飞构建只在这里接线，打分与融合复用 vindex.search。
                     t_req = time.perf_counter()
+                    query_s, k_v, rerank_v, src_v, srcs_v = _validate_search_body(body)
                     vs = _vindex()
-                    srcs = body.get("srcs")
-                    if isinstance(srcs, str):
-                        srcs = [x for x in srcs.split(",") if x]
                     look = None
                     try:
                         try:
@@ -1992,14 +2398,18 @@ def make_handler(cfg, server_holder):
                             if "unexpected keyword argument" not in str(_kw_err):
                                 raise
                             look = _snapshot_lookup(vs, cfg)
-                        res = vs.search(cfg, str(body.get("query") or ""),
-                                        k=body.get("k"),
-                                        use_rerank=body.get("rerank"),
-                                        src=body.get("src"),
-                                        srcs=srcs or None,
-                                        verbose=False,
-                                        idx=look["idx"], snapshot=look["snapshot"],
-                                        in_service=True)
+                        try:
+                            res = vs.search(cfg, query_s,
+                                            k=k_v,
+                                            use_rerank=rerank_v,
+                                            src=src_v,
+                                            srcs=srcs_v or None,
+                                            verbose=False,
+                                            idx=look["idx"], snapshot=look["snapshot"],
+                                            in_service=True)
+                        except (ValueError, OverflowError):
+                            # vindex 对歧义 label / 非法 src/srcs 取值抛 ValueError、极端数值可能 OverflowError：客户端参数错 → 400。
+                            raise BadRequest("检索参数不合法：src/srcs 取值或类型无效，或源标签存在歧义")
                     finally:
                         if look is not None and look.get("fallback_acquired"):
                             _fallback_sem.release()
@@ -2029,7 +2439,13 @@ def make_handler(cfg, server_holder):
                     tok = body.get("token")
                     self._send({"ok": _lease_drop(tok), "token": tok, "leases": _lease_alive()})
                 elif self.path.startswith("/lease"):
-                    sec = float(body.get("sec") or 300)
+                    raw_sec = body.get("sec")
+                    if raw_sec is not None and (isinstance(raw_sec, bool) or not isinstance(raw_sec, (int, float, str))):
+                        raise BadRequest("sec 必须是数字")
+                    try:
+                        sec = float(raw_sec or 300)
+                    except ValueError:
+                        raise BadRequest("sec 必须是数字")
                     tok = _lease_add(sec)
                     self._send({"ok": True, "token": tok, "sec": sec, "leases": _lease_alive()})
                 elif self.path.startswith("/watch"):
@@ -2050,9 +2466,16 @@ def make_handler(cfg, server_holder):
                                      name="vec-shutdown", daemon=True).start()
                 else:
                     self._send({"error": "not found"}, 404)
+            except BadRequest as e:
+                self.close_connection = True
+                self._send({"ok": False, "error": str(e), "code": getattr(e, "code", "bad_request")}, 400)
             except BodyTooLarge as e:
                 self.close_connection = True
-                self._send({"error": str(e)}, 413)
+                self._send({"ok": False, "error": str(e), "code": "payload_too_large"}, 413)
+            except IndexMissing as e:
+                _record_index_missing(e)
+                self._send({"ok": False, "started": False, "code": "no_index", "retryable": False,
+                            "error": str(e), "snapshot": _snapshot_public_stats(cfg)}, 409)
             except IndexUpdating as e:
                 _record_snapshot_updating(e, (time.perf_counter() - t_req0) * 1000.0)
                 self._send({"error": str(e), "code": "index_updating", "retryable": True}, 503)
@@ -2088,7 +2511,6 @@ def main():
     # torch/OpenMP 线程池因此只存在一份（不再按请求各长一套）。
     _ensure_worker()
 
-    from http.server import ThreadingHTTPServer
     host = str(cfg["service"].get("host", "127.0.0.1"))
     port = int(cfg["service"].get("port", 8479))
 
@@ -2112,14 +2534,11 @@ def main():
     # 拿到 WinError 10048，我们写清原因并非 0 退出，绝不静默进入 listening。
     # 注意：holder 只创建一次（早于 start_watch），这里必须复用同一个列表——
     # 否则看门狗永远拿不到 srv，优雅关闭会退化成 os._exit。
-    class _SingleInstanceHTTPServer(ThreadingHTTPServer):
-        allow_reuse_address = False
-        # socketserver 默认 listen backlog 只有 5；20 路裸 HTTP 同时握手时，Windows
-        # 会在 accept 队列溢出时直接重置连接（客户端只看到 fetch failed）。
-        request_queue_size = 256
-
+    # 3.3：_SingleInstanceHTTPServer 提升到模块级，便于隔离测试；Windows 仍 False，
+    # POSIX 允许复用 TIME_WAIT；同时按 service.max_connections（默认 64）限流并发连接。
     try:
-        srv = _SingleInstanceHTTPServer((host, port), make_handler(cfg, holder))
+        srv = _SingleInstanceHTTPServer((host, port), make_handler(cfg, holder),
+                                        max_connections=_max_connections(cfg))
     except OSError as e:
         winerr = getattr(e, "winerror", None)
         msg = ("[vecserve] 端口 %d 已被占用（可能已有 vecserve 在跑），本实例退出（%s%s）"

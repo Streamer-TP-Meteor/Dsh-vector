@@ -16,6 +16,7 @@ import { registerVectorMemoryRoutes } from './routes.js'
 import { SCOPE_MODES, createPrefs } from './sessionprefs.js'
 import { createSupervisor } from './supervisor.js'
 import { registerVectorMemoryTools } from './tools.js'
+import { normalizeSessionEvent, isCompactionEndEvent } from './session-event.js'
 
 export const name = 'dsh-vector-memory'
 export const inject = ['tools']
@@ -709,12 +710,13 @@ function installAutoRecall(ctx, log, projects = null, prefs = null, cards = null
     // Compaction replaces a long stretch of the conversation with a summary. The recall block
     // fetched for the old turn no longer matches the (now much shorter) context, so drop the cache
     // and let the next step search again. `compaction/end` is a *session log* event type, not a
-    // cordis event, so it has to be observed through `session/event` (payload: { session, event }).
-    ctx.on('session/event', (payload = {}) => {
+    // cordis event, so it has to be observed through `session/event`. 真实 DSH 以双参
+    // (session, event) 回调；旧夹具/mock 可能是 { session, event } 或直接事件对象，统一交给
+    // normalizeSessionEvent 归一化，避免只认单对象 payload 而永远收不到压缩完成。
+    ctx.on('session/event', (sessionOrPayload, maybeEvent) => {
       try {
-        const event = payload?.event
-        if (event?.type !== 'compaction/end') return
-        if (event?.data?.error) return
+        const { event } = normalizeSessionEvent(sessionOrPayload, maybeEvent)
+        if (!isCompactionEndEvent(event)) return
         recall.invalidateAll()
         cardText.clear()
         cards?.invalidate?.()

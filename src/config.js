@@ -5,11 +5,16 @@ import {
   PLUGIN_DIR,
   cliPath,
   configPath,
+  configPathFor,
+  dshHomeDir,
   defaultDataDir,
   engineAvailable,
   engineDir,
   firstExistingPython,
+  legacyEngineDir,
   pythonCandidates,
+  rememberConfigPath,
+  userConfigDir,
 } from './paths.js'
 // 隐私收敛：迁移逻辑在 privacy.js（不 import 任何插件模块），这里只引用，避免循环 import。
 import { migrateImplicitAutoArchive } from './privacy.js'
@@ -28,7 +33,7 @@ import { migrateImplicitAutoArchive } from './privacy.js'
  */
 
 // 兼容旧导入路径（engine.js / routes.js / sessionprefs.js 都从 config.js 拿）。
-export { PLUGIN_DIR, cliPath, configPath, engineAvailable, engineDir, defaultDataDir, pythonCandidates }
+export { PLUGIN_DIR, cliPath, configPath, configPathFor, dshHomeDir, engineAvailable, engineDir, defaultDataDir, legacyEngineDir, pythonCandidates, rememberConfigPath, userConfigDir }
 
 export const DEFAULTS = {
   // 空串 = 第一次运行时自动探测（见 paths.js 的 pythonCandidates）。
@@ -112,6 +117,8 @@ export const DEFAULTS = {
     // PDF 天生比文本大（65 页中文论文 4-8MB），用 512KB 的通用上限会把它们全排除，
     // 所以 PDF 单独给一个更宽的上限；扫描件没有文本层，索引时会静默产出 0 块。
     max_pdf_kb: 8192,
+    // 仅用于自动登记前的内容量估算；已登记源的实际索引/文件卡/目录卡与体积扫描按
+    // project_sources[].exclude_dirs（或固定 sources[].exclude_dirs）排除，不读这里的值。
     exclude_dirs: [],
     code_index: true,
     max_symbols_per_file: 20,
@@ -314,6 +321,9 @@ export async function readConfig() {
   // 空值 = 没配过：第一次运行时把探测结果落成具体路径，这样 Python 侧不用再猜。
   if (!config.data_dir) config.data_dir = defaultDataDir()
   if (!config.python) config.python = firstExistingPython()
+  // 记住这个内存对象实际来自哪份配置文件：engine.runCli/search/buildIndex 以它为准，
+  // 不能被全局 env/configPath() 覆盖（显式 configPath 字段优先，其次本关联）。
+  rememberConfigPath(config, path)
   return { config, path, raw, error, migratedAutoArchive }
 }
 
@@ -328,7 +338,9 @@ async function fileSize(path) {
 
 /** Atomic write: tmp file + rename, with one .bak of the previous content. */
 export async function writeConfig(config) {
-  const path = configPath()
+  // 已由 readConfig/writeConfig 关联到实际文件的对象写回同一路径；纯新对象才落当前默认。
+  // 避免运行期切换 DSH_HOME 后用旧对象写错 profile。
+  const path = configPathFor(config) || configPath()
   await mkdir(dirname(path), { recursive: true })
   const existed = existsSync(path)
   if (existed) {
@@ -341,6 +353,7 @@ export async function writeConfig(config) {
   const tmp = `${path}.tmp-${process.pid}`
   await writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
   await rename(tmp, path)
+  rememberConfigPath(config, path)
   return { path, bytes: await fileSize(path), hadBackup: existed }
 }
 

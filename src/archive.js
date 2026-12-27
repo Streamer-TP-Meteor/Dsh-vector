@@ -3,9 +3,8 @@
 import { readFileSync, readdirSync, statSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { zstdDecompress } from 'node:zlib'
 import { promisify } from 'node:util'
-import { homedir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
-import { defaultDataDir } from './config.js'
+import { dshHomeDir, defaultDataDir } from './config.js'
 
 const unzstd = promisify(zstdDecompress)
 
@@ -48,7 +47,9 @@ const blockText = (blocks) =>
 export function defaultSessionsDir() {
   const env = process.env.DSH_VECTOR_MEMORY_SESSIONS || process.env.DSH_SESSIONS_DIR
   if (env) return env
-  return join(homedir(), '.dsh', 'sessions')
+  // 与配置/数据/令牌同一隔离边界：自定义 DSH_HOME 时默认会话也在该 profile 下；
+  // 未设或等于默认 ~/.dsh 时 dshHomeDir() 返回原路径，保持旧行为。
+  return join(dshHomeDir(), 'sessions')
 }
 
 export function archiveSettings(config) {

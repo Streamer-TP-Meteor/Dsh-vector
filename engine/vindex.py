@@ -621,13 +621,15 @@ class _ServiceLease(object):
         return self
 
 
-def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None, detail=None):
+def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0, t_start=None, detail=None, bulk=False):
     """kind: query | document。返回 float32 [n, dim]（已 L2 归一化）。
 
     sink: 可选回调 sink(part_texts, part_vecs)，每批算完立刻回调一次。
     断点续算（S1-1）用它把「已算好的一批向量」写进 append-only journal ——
     进程下一秒被杀，这批也不会白算。回调异常不会影响 embedding 本身。
     reused/t_start: 只影响 verbose 进度行（复用块数、速率与剩余时间估计），不改变结果。
+    bulk: 仅批量建索引时由 build_index 传 True，HTTP body 带 "bulk": true，服务端据此跳过
+    按条协作切片、整批 encode；普通交互文档嵌入与查询嵌入保持默认 False（不带该字段）。
     """
     out = []
     embed_q_ms = 0
@@ -641,7 +643,12 @@ def embed_texts(cfg, texts, kind="document", verbose=False, sink=None, reused=0,
     for i in range(0, len(texts), batch):
         part = texts[i:i + batch]
         # SVC-③：断连/超时/URLError 走统一重试（服务被宿主退出杀掉也能自愈继续）
-        r = _post_retry(cfg, url, {"texts": part, "kind": kind}, attempts=attempts,
+        payload = {"texts": part, "kind": kind}
+        if bulk:
+            # 3.3.0（同步 3.2.1 生产热修）：批量建索引告知服务端按完整批 encode；逐 4 条切片
+            # 会让 32 条请求变成 8 次编码，本机实测索引吞吐大幅下降。交互文档嵌入仍走默认切片。
+            payload["bulk"] = True
+        r = _post_retry(cfg, url, payload, attempts=attempts,
                         verbose=verbose, what="embed")
         vecs = r.get("vectors")
         if not isinstance(vecs, list) or len(vecs) != len(part):
@@ -1141,6 +1148,37 @@ def _is_reparse_dir(p):
         return True
 
 
+def _real_norm_path(p):
+    """realpath + normcase 的可比较路径；解析失败返回 None（按不可用处理）。"""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(p)))
+    except (OSError, ValueError):
+        return None
+
+
+def _path_within_source_root(path, src):
+    """文件型链接/重解析点的收录边界：realpath 之后必须落在所属源 root 内。
+
+    与 read_source_file/_configured_roots 的 realpath+normcase 前缀比较同口径，
+    只是限定为「所属源」的 root（比读取时允许任意已配置源更严），避免一个源内的
+    链接把另一个源或源外的内容以本源的标签/相对路径带进索引。根内合法链接保留；
+    越界/解析失败的链接直接跳过，不进入 chunks/vectors/metadata/manifest。
+    """
+    root = (src or {}).get("root") if isinstance(src, dict) else None
+    if not root:
+        return False
+    real = _real_norm_path(path)
+    root_real = _real_norm_path(root)
+    if not real or not root_real:
+        return False
+    if real == root_real:
+        return True
+    base = root_real.rstrip("\\/")
+    if not base:
+        return False
+    return real.startswith(base + os.sep)
+
+
 def _pat_segments(pat):
     return [s for s in str(pat).replace("\\", "/").split("/") if s]
 
@@ -1282,6 +1320,10 @@ def _collect_src_files(cfg, src, roots, names, accept, seen):
     for pat in src.get("globs") or ["**/*.md"]:
         for p in _walk_glob(root, pat, exclude, src.get("exclude_globs")):
             if not os.path.isfile(p):
+                continue
+            # 文件型 symlink / 重解析点：realpath 后必须仍在所属源 root 内（与 read 边界同口径）；
+            # 越界链接直接跳过（不进 chunks/vectors/metadata/manifest），根内合法链接保留。
+            if not _path_within_source_root(p, src):
                 continue
             low = p.lower()
             if not low.endswith(exts):
@@ -1476,6 +1518,9 @@ def _card_scan(src, cfg):
     for pat in src.get("globs") or ["**/*.md"]:
         for p_ in _walk_glob(root, pat, exclude, src.get("exclude_globs")):
             if not os.path.isfile(p_):
+                continue
+            # 目录卡口径与正文/文件卡一致：越界文件链接不登记、不读标题，避免把源外内容带进卡片块。
+            if not _path_within_source_root(p_, src):
                 continue
             low = p_.lower()
             if not low.endswith(exts):
@@ -3703,7 +3748,7 @@ def build_index(cfg, force=False, verbose=True, only=None, files=None, reembed=F
         try:
             vecs = embed_texts(cfg, need, kind="document", verbose=verbose,
                                sink=(jr.append if jr is not None else None),
-                               reused=stats["reused"], t_start=t0)
+                               reused=stats["reused"], t_start=t0, bulk=True)
         finally:
             lease.release()
             _restore_watch_after_index(cfg)
@@ -3943,6 +3988,169 @@ def _empty_search_info(state, build_ms):
             "ms_dense_score": 0, "ms_fusion": 0}
 
 
+def _normalize_src_filter(src, srcs):
+    """严格校验 search 的 src / srcs 并归一为 token 列表。
+
+    - src 只能是 str 或 None；srcs 只能是 None、str、list/tuple[str]；
+    - 其他类型（int/dict/set/含非 str 元素的列表等）统一抛 ValueError，便于 HTTP 映射 400；
+    - srcs 为 str 时按英文逗号拆分；空串/空列表归一为空 token。
+      按 3.2.1 兼容口径：None、[]、''、src=''、src+空 srcs 等空 token 不构成过滤；
+      纯空白不是空串（保留为未知 token → 零命中，与旧行为一致）。
+    """
+    if src is not None and not isinstance(src, str):
+        raise ValueError("src 必须是 str 或 None，收到 %s" % type(src).__name__)
+    tokens = []
+    if src is not None and src != "":
+        _s = src.strip()
+        # 空串不构成过滤；纯空白不是合法源名，保留为未知 token（旧行为也是匹配不到→零命中）
+        tokens.append(_s if _s else src)
+    if srcs is None:
+        pass
+    elif isinstance(srcs, str):
+        if srcs != "":
+            for part in srcs.split(","):
+                _p = part.strip()
+                if _p:
+                    tokens.append(_p)
+                elif part:
+                    tokens.append(part)
+    elif isinstance(srcs, (list, tuple)):
+        for _i, item in enumerate(srcs):
+            if not isinstance(item, str):
+                raise ValueError("srcs 列表第 %d 项必须是 str，收到 %s" % (_i, type(item).__name__))
+            if item == "":
+                continue
+            _p = item.strip()
+            tokens.append(_p if _p else item)
+    else:
+        raise ValueError("srcs 必须是 None、str 或 list/tuple[str]，收到 %s" % type(srcs).__name__)
+    return tokens
+
+
+def _source_alias_index(cfg):
+    """配置源别名表：canonical name、id、显式 label → canonical metadata.src 值。
+
+    canonical 与 build_index 写入 meta.src 的口径一致（source.name，缺 name 时回退 _src_label），
+    与 _src_label 的展示 label 不同，避免把「显示名」误当存储值。
+    """
+    entries, seen = [], set()
+
+    def _collect(seq, only_enabled=False):
+        for s in (seq or []):
+            if not isinstance(s, dict) or not s.get("root"):
+                continue
+            if only_enabled and s.get("enabled") is False:
+                continue
+            try:
+                canon = str(s.get("name") or _src_label(s)).strip()
+            except Exception:
+                continue
+            if not canon or canon in seen:
+                continue
+            seen.add(canon)
+            entries.append((canon, s))
+
+    if isinstance(cfg, dict):
+        try:
+            _collect(all_sources(cfg))
+        except Exception:
+            pass
+        _collect(cfg.get("sources"))
+        _collect(project_sources(cfg), only_enabled=True)
+
+    names, ids, labels, info = {}, {}, {}, {}
+    for canon, s in entries:
+        raw_name = s.get("name") if isinstance(s.get("name"), str) and s.get("name") else None
+        raw_id = s.get("id") if isinstance(s.get("id"), str) and s.get("id") else None
+        raw_label = s.get("label") if isinstance(s.get("label"), str) and s.get("label") else None
+        sid = raw_id.strip() if raw_id and raw_id.strip() else None
+        label = raw_label.strip() if raw_label and raw_label.strip() else None
+        # raw_* 保留未 strip 的配置原值：历史 index 的 meta.src 直接写 raw name/label，
+        # 允许集合需同时含规范名与原始字面值，带首尾空格的旧源才能继续按 label/name 命中。
+        info[canon] = {"id": sid, "label": label, "raw_name": raw_name, "raw_id": raw_id, "raw_label": raw_label}
+        names.setdefault(canon, set()).add(canon)
+        if sid:
+            ids.setdefault(sid, set()).add(canon)
+        if label:
+            labels.setdefault(label, set()).add(canon)
+    return names, ids, labels, info
+
+
+def _resolve_source_allow(cfg, tokens, meta=None):
+    """把过滤 token 解析为可匹配 metadata.src 的别名集合。
+
+    返回 None = 不限制来源（token 为空）；返回 set() = 指定了过滤但无任何可匹配项（未知源→零命中）。
+    解析优先级 name > id > 唯一 label；label/id 歧义抛 ValueError（明确中文信息）。
+    别名集合覆盖 canonical name、id 与「唯一且不与任何源名/id 冲突的 label」，
+    以兼容旧索引可能存了 name / 回退 label 的 meta.src 值（无需重建索引）。
+    配置别名都解析不到的 token 再按 meta.src 字面值兜底（未同步配置的旧索引也仍可按原名过滤）。
+    """
+    if not tokens:
+        return None
+    try:
+        names, ids, labels, info = _source_alias_index(cfg)
+    except Exception:
+        names, ids, labels, info = {}, {}, {}, {}
+    allow = set()
+    meta_srcs = None
+
+    def _meta_values():
+        nonlocal meta_srcs
+        if meta_srcs is None:
+            meta_srcs = set()
+            for m in (meta or []):
+                if isinstance(m, dict):
+                    v = m.get("src")
+                    if isinstance(v, str) and v:
+                        meta_srcs.add(v)
+        return meta_srcs
+
+    for tok in tokens:
+        targets = None
+        if tok in names:
+            targets = set(names[tok])
+        elif tok in ids:
+            targets = set(ids[tok])
+            if len(targets) > 1:
+                raise ValueError("源 id「%s」对应多个源（%s），请改用源名指定"
+                                 % (tok, "、".join(sorted(targets))))
+        elif tok in labels:
+            targets = set(labels[tok])
+            if len(targets) > 1:
+                raise ValueError("源标签「%s」不唯一，对应多个源（%s）；请改用源名或 id 指定"
+                                 % (tok, "、".join(sorted(targets))))
+        if targets is not None:
+            for canon in targets:
+                allow.add(canon)
+                inf = info.get(canon) or {}
+                sid = inf.get("id")
+                if sid and (sid not in names or names.get(sid) == {canon}):
+                    allow.add(sid)
+                lab = inf.get("label")
+                # label 可加入的条件：该 label 唯一，且不与「别的源」的 name/id 冲突；
+                # 与本 canon 自身同名/同 id 不算冲突（旧源没有 name 时 canon 就是去空格后的 label）。
+                lab_conflict = ((lab in names and names.get(lab) != {canon})
+                                or (lab in ids and ids.get(lab) != {canon}))
+                lab_ok = bool(lab and len(labels.get(lab) or ()) == 1 and not lab_conflict)
+                if lab_ok:
+                    allow.add(lab)
+                # 该源自己的原始字面值（含首尾空格）：raw_name 只随已解析到该源的 token 加入；
+                # raw_id/raw_label 仍须通过与规范 id/label 相同的冲突检查，避免把别的源带入。
+                raw_name = inf.get("raw_name")
+                if isinstance(raw_name, str) and raw_name:
+                    allow.add(raw_name)
+                raw_id = inf.get("raw_id")
+                if (isinstance(raw_id, str) and raw_id and sid
+                        and (sid not in names or names.get(sid) == {canon})):
+                    allow.add(raw_id)
+                raw_label = inf.get("raw_label")
+                if isinstance(raw_label, str) and raw_label and lab_ok:
+                    allow.add(raw_label)
+        elif tok in _meta_values():
+            allow.add(tok)
+    return allow
+
+
 def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=False, idx=None,
            snapshot=None, in_service=False):
     """混合检索。
@@ -3952,6 +4160,8 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
     传 SparseSnapshot：使用常驻服务缓存的只读快照。
     in_service=True 时跳过 ensure_service 的自连 HTTP（服务自己就是 embedding 提供方）。
     """
+    # 严格类型校验先于加载索引/调用 embedding：非法 src/srcs 立即 ValueError（HTTP 层可映射 400）。
+    _filter_tokens = _normalize_src_filter(src, srcs)
     cfg_s = cfg["search"]
     k = int(k or cfg_s.get("k", 5))
     if use_rerank is None:
@@ -3960,6 +4170,7 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
         idx = load_index(cfg)
     meta, vec, ch = idx["meta"], idx["vectors"], idx["ch"]
     n_total = len(meta)
+    allow = _resolve_source_allow(cfg, _filter_tokens, meta)
 
     # 快照可用性 / 本地构建。服务路径把构建放在缓存层并传 snapshot，这里只测本地构建。
     ms_snapshot_build = 0.0
@@ -3979,11 +4190,13 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
     else:
         snapshot_state = "hit"
 
-    allow = set(x for x in ([src] if src else []) + list(srcs or []) if x)
+    # 指定了过滤却解析不到任何来源（未知源）→ 稳定零命中，info 形状与旧未知源一致。
+    if allow is not None and not allow:
+        return [], _empty_search_info(snapshot_state, ms_snapshot_build)
 
     mask = None
     if snapshot is not None:
-        mask = snapshot.mask_for(allow) if allow else None
+        mask = snapshot.mask_for(allow) if allow is not None else None
         if mask is None:
             ok_idx = np.arange(snapshot.N, dtype=np.int64)
             secondary_positions = snapshot.secondary_order
@@ -3998,9 +4211,12 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
             else:
                 secondary_positions = np.zeros(0, dtype=np.int64)
     else:
-        src_list = [i for i, m in enumerate(meta) if (not allow or m["src"] in allow)]
+        if allow is None:
+            src_list = list(range(len(meta)))
+        else:
+            src_list = [i for i, m in enumerate(meta) if m.get("src") in allow]
         ok_idx = np.asarray(src_list, dtype=np.int64)
-        has_filter = bool(allow)
+        has_filter = allow is not None
         if ok_idx.size:
             def _fb_key(pos):
                 m = meta[int(ok_idx[pos])]
@@ -4068,7 +4284,8 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
                     add[n] = ident_boost * unit * min(hits_n, 3)
             fused = fused + add
 
-    # dedupe by (rel, line)：长块细切后同一可能命中多块，只保留得分最高（并列时最靠前）的一块。
+    # dedupe by (src, rel, line)：同一源内长块细切后同一位置只保留得分最高（并列时最靠前）的一块；
+    # 源身份是键的一部分，不同源恰好同 rel/line 的块都保留。
     order = secondary_positions[np.argsort(-fused[secondary_positions], kind="stable")]
     seen_key = set()
     picked = []
@@ -4076,7 +4293,7 @@ def search(cfg, query, k=None, use_rerank=None, src=None, srcs=None, verbose=Fal
     for j in order:
         i = int(ok_idx[int(j)])
         m = meta[i]
-        key = (m["rel"], m["line"])
+        key = (m.get("src"), m.get("rel"), m.get("line"))
         if key in seen_key:
             continue
         seen_key.add(key)
